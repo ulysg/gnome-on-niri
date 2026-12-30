@@ -36,6 +36,12 @@ Key architecture:
 - The addon connects to the **host** Niri Wayland display via
   `NIRI_PANEL_WAYLAND_DISPLAY` (set by the launcher before GNOME Shell starts its
   own headless Wayland compositor).
+- The launcher connects headless GNOME Shell to the **host** session bus through
+  a filtered `xdg-dbus-proxy` policy, temporarily sets/restores
+  `org.gnome.desktop.interface scaling-factor`, and starts `gsd-rfkill` if needed.
+- The extension optionally provides an `org.gnome.SessionManager` shim backed by
+  `systemctl`/`loginctl` for Quick Settings power actions, and overrides the lock
+  action to run `NIRI_PANEL_LOCK_COMMAND`/a detected locker/`loginctl lock-session`.
 
 ## Rules for coding agents
 

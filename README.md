@@ -40,7 +40,8 @@ scripts/      build helper
 
 Requirements: GLib/GIO, GObject introspection, Wayland client,
 Mutter 51.2 development packages (`mutter-clutter-51`, `mutter-cogl-51`,
-`mutter-mtk-51`), and `wayland-scanner`.
+`mutter-mtk-51`), and `wayland-scanner`. At runtime the launcher also uses
+`xdg-dbus-proxy`, `gsd-rfkill`, and systemd's `systemctl`/`loginctl`.
 
 ```sh
 ./scripts/build.sh
@@ -67,14 +68,16 @@ monitor and buffer scale. If auto-detection is not possible, you can still set
 `NIRI_PANEL_WIDTH`, `NIRI_PANEL_HEIGHT` (both logical), and optionally
 `NIRI_PANEL_SCALE` (render scale) or `NIRI_PANEL_OUTPUT` manually.
 
-It runs `gnome-shell` headless in a private session bus by default
-(`NIRI_PANEL_SHARED_BUS=1` to use the current session bus). On the private bus
-the launcher also starts `gsd-rfkill`, so GNOME's Bluetooth and airplane-mode
-quick settings work; the Quick Settings settings button opens GNOME Control
-Center (`allowSettings` is enabled in the session mode). Apps launched from the
-panel are spawned with the host Wayland display, host session bus, host
-GSettings configuration, and `XDG_CURRENT_DESKTOP=GNOME`, so GNOME Settings
-opens as a normal Niri window.
+The launcher exposes the host session bus to headless GNOME Shell through a
+filtered `xdg-dbus-proxy` policy, so host-integrated services (calendar/EDS,
+GNOME Weather, GNOME Clocks, dconf) work without taking over host notification
+or session names. It temporarily sets `org.gnome.desktop.interface
+scaling-factor` to the render scale and restores it on exit, and starts
+`gsd-rfkill` if no `org.gnome.SettingsDaemon.Rfkill` service is running. The
+Quick Settings settings button opens GNOME Control Center (`allowSettings` is
+enabled in the session mode). Apps launched from the panel are spawned with the
+host Wayland display, host session bus, host GSettings configuration, and
+`XDG_CURRENT_DESKTOP=GNOME`, so GNOME Settings opens as a normal Niri window.
 
 ## Current limitations
 

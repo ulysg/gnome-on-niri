@@ -30,6 +30,7 @@ export XDG_DATA_DIRS="$DATA_DIR:$PREFIX/share:${XDG_DATA_DIRS:-/usr/local/share:
 
 HOST_WAYLAND_DISPLAY="${NIRI_PANEL_WAYLAND_DISPLAY:-${WAYLAND_DISPLAY:-wayland-1}}"
 export NIRI_PANEL_WAYLAND_DISPLAY="$HOST_WAYLAND_DISPLAY"
+ORIGINAL_XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-}"
 
 HOST_WAYLAND_PATH="$HOST_WAYLAND_DISPLAY"
 if [[ "$HOST_WAYLAND_PATH" != /* ]]; then
@@ -125,22 +126,144 @@ fi
 
 export NIRI_PANEL_OUTPUT="$OUTPUT"
 
-HOST_DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}"
-HOST_XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-}"
-HOST_GSETTINGS_BACKEND="${GSETTINGS_BACKEND:-}"
+XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && ! -S "$XDG_RUNTIME_DIR/bus" ]]; then
+    echo "gnome-on-niri: no user session bus found" >&2
+    exit 1
+fi
+HOST_DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 export NIRI_PANEL_HOST_DBUS_SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS"
-export NIRI_PANEL_HOST_XDG_CONFIG_HOME="$HOST_XDG_CONFIG_HOME"
-export NIRI_PANEL_HOST_GSETTINGS_BACKEND="$HOST_GSETTINGS_BACKEND"
 
-# Headless Mutter has no physical monitor size, so set its scale explicitly
-# through an isolated keyfile GSettings store to avoid touching user settings.
-CONFIG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gnome-on-niri.XXXXXX")"
-trap 'rm -rf "$CONFIG_DIR"' EXIT INT TERM
-mkdir -p "$CONFIG_DIR/glib-2.0/settings"
-printf '[org/gnome/desktop/interface]\nscaling-factor=%s\n' "$SCALE" \
-    > "$CONFIG_DIR/glib-2.0/settings/keyfile"
-export XDG_CONFIG_HOME="$CONFIG_DIR"
-export GSETTINGS_BACKEND=keyfile
+RUNTIME_TMP="$(mktemp -d "$XDG_RUNTIME_DIR/gnome-on-niri.XXXXXX")"
+chmod 700 "$RUNTIME_TMP"
+PROXY_SOCKET="$RUNTIME_TMP/bus"
+PROXY_PID=""
+RFKILL_PID=""
+SCALE_CHANGED=0
+ACTIVATION_ENV_CHANGED=0
+ORIGINAL_SCALE=""
+
+set_activation_desktop() {
+    command -v gdbus >/dev/null 2>&1 || return 1
+    DBUS_SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS" \
+        gdbus call --session --dest org.freedesktop.DBus \
+            --object-path /org/freedesktop/DBus \
+            --method org.freedesktop.DBus.UpdateActivationEnvironment \
+            "{\"XDG_CURRENT_DESKTOP\": \"$1\", \"WAYLAND_DISPLAY\": \"$HOST_WAYLAND_DISPLAY\"}" \
+            >/dev/null 2>&1
+}
+
+cleanup() {
+    if [[ "$ACTIVATION_ENV_CHANGED" == 1 ]]; then
+        set_activation_desktop "$ORIGINAL_XDG_CURRENT_DESKTOP" || true
+        ACTIVATION_ENV_CHANGED=0
+    fi
+    if [[ -n "$RFKILL_PID" ]]; then
+        kill "$RFKILL_PID" 2>/dev/null || true
+        wait "$RFKILL_PID" 2>/dev/null || true
+        RFKILL_PID=""
+    fi
+    if [[ -n "$PROXY_PID" ]]; then
+        kill "$PROXY_PID" 2>/dev/null || true
+        wait "$PROXY_PID" 2>/dev/null || true
+        PROXY_PID=""
+    fi
+    if [[ "$SCALE_CHANGED" == 1 ]]; then
+        DBUS_SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS" \
+            gsettings set org.gnome.desktop.interface scaling-factor \
+            "${ORIGINAL_SCALE#* }" >/dev/null 2>&1 || true
+        SCALE_CHANGED=0
+    fi
+    if [[ -n "$RUNTIME_TMP" ]]; then
+        rm -rf "$RUNTIME_TMP"
+        RUNTIME_TMP=""
+    fi
+}
+trap cleanup EXIT INT TERM
+
+# Expose the host session bus to GNOME Shell with a restricted ownership policy,
+# so host-integrated services (calendar, weather, clocks) and user GSettings
+# work without taking over host notification/session names.
+if command -v xdg-dbus-proxy >/dev/null 2>&1; then
+    xdg-dbus-proxy "$HOST_DBUS_SESSION_BUS_ADDRESS" "$PROXY_SOCKET" --filter \
+        --talk=ca.desrt.dconf \
+        --talk=org.freedesktop.impl.portal.* \
+        --talk=org.freedesktop.portal.* \
+        --talk=org.freedesktop.systemd1 \
+        --talk=org.gnome.Calendar \
+        --talk=org.gnome.Evolution \
+        --talk=org.gnome.Settings \
+        --talk=org.gnome.SessionManager \
+        --talk=org.gnome.Shell.CalendarServer \
+        --talk=org.gnome.SettingsDaemon.* \
+        --talk=org.gnome.Weather \
+        --talk=org.gnome.clocks \
+        --talk=org.gtk.vfs.* \
+        --own=org.gnome.Shell \
+        --own=org.gnome.Shell.AudioDeviceSelection \
+        --own=org.gnome.Shell.Brightness \
+        --own=org.gnome.Shell.Introspect \
+        --own=org.gnome.Shell.Screenshot \
+        --own=org.gnome.Shell.ScreenShield \
+        --own=org.gnome.Shell.Wacom.PadOsd \
+        >/dev/null 2>&1 &
+    PROXY_PID=$!
+    for _ in {1..50}; do
+        [[ -S "$PROXY_SOCKET" ]] && break
+        sleep 0.02
+    done
+    if [[ ! -S "$PROXY_SOCKET" ]] || ! kill -0 "$PROXY_PID" 2>/dev/null; then
+        echo "gnome-on-niri: failed to start xdg-dbus-proxy" >&2
+        exit 1
+    fi
+    SESSION_BUS_ADDRESS="unix:path=$PROXY_SOCKET"
+else
+    echo "gnome-on-niri: warning: xdg-dbus-proxy not found; using host session bus" >&2
+    SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS"
+fi
+
+# Headless Mutter has no physical monitor size; temporarily set GNOME's scaling
+# factor to the render scale and restore it when the panel exits.
+ORIGINAL_SCALE="$(DBUS_SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS" \
+    gsettings get org.gnome.desktop.interface scaling-factor 2>/dev/null || true)"
+if [[ "$ORIGINAL_SCALE" != "uint32 $SCALE" ]]; then
+    if [[ -n "$ORIGINAL_SCALE" ]] &&
+       DBUS_SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS" \
+           gsettings set org.gnome.desktop.interface scaling-factor "$SCALE" \
+           >/dev/null 2>&1; then
+        SCALE_CHANGED=1
+    else
+        echo "gnome-on-niri: failed to set GNOME scaling factor to $SCALE" >&2
+        exit 1
+    fi
+fi
+
+if [[ -x /usr/libexec/gsd-rfkill ]]; then
+    HAS_RFKILL="$(DBUS_SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS" \
+        gdbus call --session --dest org.freedesktop.DBus \
+            --object-path /org/freedesktop/DBus \
+            --method org.freedesktop.DBus.NameHasOwner \
+            org.gnome.SettingsDaemon.Rfkill 2>/dev/null || true)"
+    if [[ "$HAS_RFKILL" != *true* ]]; then
+        DBUS_SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS" \
+            /usr/libexec/gsd-rfkill >/dev/null 2>&1 &
+        RFKILL_PID=$!
+        sleep 0.2
+    fi
+fi
+
+# D-Bus-activated apps (GNOME Settings, Calendar, etc.) inherit the host
+# daemon's activation environment, so point it at the host display with a GNOME
+# desktop identity for the lifetime of the panel.
+if set_activation_desktop GNOME; then
+    ACTIVATION_ENV_CHANGED=1
+else
+    echo "gnome-on-niri: warning: failed to update D-Bus activation environment" >&2
+fi
+
+# GLib picks desktop-specific mimeapps defaults from XDG_CURRENT_DESKTOP at
+# startup (e.g. GNOME Calendar for text/calendar instead of host defaults).
+export XDG_CURRENT_DESKTOP=GNOME
 
 SHELL_ARGS=(
     --headless
@@ -151,26 +274,5 @@ SHELL_ARGS=(
     --mode=niri-panel
 )
 
-if [[ "${NIRI_PANEL_SHARED_BUS:-0}" != "1" ]] && command -v dbus-run-session >/dev/null 2>&1; then
-    # Run gsd-rfkill on the private bus so GNOME's Bluetooth/airplane-mode
-    # quick settings have the org.gnome.SettingsDaemon.Rfkill service.
-    dbus-run-session -- bash -c '
-        rfkill_pid=""
-        cleanup() {
-            if [[ -n "$rfkill_pid" ]]; then
-                kill "$rfkill_pid" 2>/dev/null || true
-                wait "$rfkill_pid" 2>/dev/null || true
-            fi
-        }
-        trap cleanup EXIT
-        if [[ -x /usr/libexec/gsd-rfkill ]]; then
-            /usr/libexec/gsd-rfkill >/dev/null 2>&1 &
-            rfkill_pid=$!
-            sleep 0.2
-        fi
-        "$@"
-        exit $?
-    ' bash "$GNOME_SHELL" "${SHELL_ARGS[@]}"
-else
-    "$GNOME_SHELL" "${SHELL_ARGS[@]}"
-fi
+export DBUS_SESSION_BUS_ADDRESS="$SESSION_BUS_ADDRESS"
+"$GNOME_SHELL" "${SHELL_ARGS[@]}"
