@@ -15,7 +15,11 @@ Presents the original GNOME Shell top bar as a Wayland layer-shell surface on
 - input region is panel-only normally and full-surface while a menu/modal grab is
   active (so click-outside closes menus);
 - reserves the panel height with a separate transparent layer surface using
-  `exclusive_zone` (top-anchored, no scaling/multi-output yet);
+  `exclusive_zone`;
+- auto-detects the focused Niri output's logical size and scale from
+  `niri msg --json outputs` and renders the panel at an integer scale factor
+  (HiDPI and fractional host scales are supported by rendering at `ceil(scale)`
+  and using `wl_surface` buffer scale);
 - shows GNOME's Activities workspace dots synced to Niri workspaces via
   `niri msg --json event-stream`.
 
@@ -51,12 +55,17 @@ To build the unmodified submodules into `build/prefix` instead:
 
 ## Run
 
-The launcher must see the host Niri Wayland socket (`WAYLAND_DISPLAY`) and
-needs to know the output size:
+The launcher must see the host Niri Wayland socket (`WAYLAND_DISPLAY`):
 
 ```sh
-NIRI_PANEL_WIDTH=1920 NIRI_PANEL_HEIGHT=1080 ./bin/gnome-on-niri-panel
+./bin/gnome-on-niri-panel
 ```
+
+It queries `niri msg --json outputs` to find the focused output's logical size,
+host scale, and name, then launches headless GNOME Shell with a matching virtual
+monitor and buffer scale. If auto-detection is not possible, you can still set
+`NIRI_PANEL_WIDTH`, `NIRI_PANEL_HEIGHT` (both logical), and optionally
+`NIRI_PANEL_SCALE` (render scale) or `NIRI_PANEL_OUTPUT` manually.
 
 It runs `gnome-shell` headless in a private session bus by default
 (`NIRI_PANEL_SHARED_BUS=1` to use the current session bus).
@@ -68,8 +77,10 @@ It runs `gnome-shell` headless in a private session bus by default
 - Live capture is throttled to ~30 Hz and uses Clutter redraw-clip damage
   regions to capture only changed rectangles; the full SHM buffer is still
   uploaded from a master image each commit.
-- Assumes one top-anchored panel at scale 1 and a virtual monitor matching the
-  host output size.
+- Supports one top-anchored panel on the focused/detected output; full
+  multi-output panels and runtime output/scale changes require a restart.
+- Fractional host scales are rendered at the next integer scale factor and
+  scaled by the compositor (supersampled rather than fractional-buffer-exact).
 - Exclusive-zone height is fixed to the initial panel height.
 - Workspace indicator requires the `niri` CLI in `PATH` and `NIRI_SOCKET` in the
   shell environment (`NIRI_PANEL_NIRI_BIN` can override the binary).

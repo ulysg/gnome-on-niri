@@ -32,6 +32,7 @@ typedef struct
   gint stage_width;
   gint stage_height;
   gint panel_height;
+  gint render_scale;
 
   gboolean dirty;
   gboolean input_full;
@@ -324,6 +325,9 @@ tick_cb (gpointer user_data)
 
   if (p->dirty && !niri_wayland_is_buffer_busy (p->wayland)) {
     gint cap_x, cap_y, cap_w, cap_h;
+    gint scale = p->render_scale;
+    gint pixel_w, pixel_h;
+    gsize row_bytes;
     gint row;
     g_autoptr (GBytes) bytes = NULL;
     gsize size;
@@ -361,7 +365,7 @@ tick_cb (gpointer user_data)
 
     bytes = niri_capture_stage (G_OBJECT (p->stage),
                                 cap_x, cap_y, cap_w, cap_h,
-                                1.0f, &error);
+                                (gfloat) scale, &error);
     if (!bytes) {
       g_warning ("niri-panel: capture failed: %s", error->message);
       g_clear_error (&error);
@@ -370,19 +374,24 @@ tick_cb (gpointer user_data)
       return G_SOURCE_CONTINUE;
     }
 
+    pixel_w = cap_w * scale;
+    pixel_h = cap_h * scale;
+    row_bytes = (gsize) pixel_w * 4;
+
     data = g_bytes_get_data (bytes, &size);
-    if (!data || size < (gsize) cap_w * 4 * cap_h) {
+    if (!data || size < row_bytes * (gsize) pixel_h) {
       g_warning ("niri-panel: capture returned an unexpectedly small buffer");
       p->damage_valid = FALSE;
       p->damage_full = FALSE;
       return G_SOURCE_CONTINUE;
     }
 
-    for (row = 0; row < cap_h; row++) {
-      memcpy (p->master + (gsize) (cap_y + row) * p->master_stride +
-              (gsize) cap_x * 4,
-              data + (gsize) row * cap_w * 4,
-              (gsize) cap_w * 4);
+    for (row = 0; row < pixel_h; row++) {
+      memcpy (p->master +
+              (gsize) (cap_y * scale + row) * p->master_stride +
+              (gsize) cap_x * scale * 4,
+              data + (gsize) row * row_bytes,
+              row_bytes);
     }
     p->damage_valid = FALSE;
     p->damage_full = FALSE;
@@ -420,8 +429,13 @@ niri_start (GObject  *stage,
   ClutterVirtualInputDevice *keyboard;
   gfloat panel_unused_x, panel_unused_y;
   gfloat panel_width, panel_height;
+  gfloat view_scale;
+  ClutterStageView *stage_view;
   gint stage_width, stage_height;
   gint capture_height;
+  gint render_scale;
+  gint frame_pixel_width, frame_pixel_height, frame_stride;
+  gint master_width, master_height;
   g_autoptr (GBytes) frame = NULL;
   gsize frame_size;
   const guint8 *frame_data;
@@ -484,6 +498,10 @@ niri_start (GObject  *stage,
     return FALSE;
   }
 
+  stage_view = clutter_stage_get_view_at (clutter_stage, 0, 0);
+  view_scale = stage_view ? clutter_stage_view_get_scale (stage_view) : 1.0f;
+  render_scale = MAX (1, (gint) roundf (view_scale));
+
   context = clutter_actor_get_context (stage_actor);
   backend = context ? clutter_context_get_backend (context) : NULL;
   seat = backend ? clutter_backend_get_default_seat (backend) : NULL;
@@ -509,8 +527,8 @@ niri_start (GObject  *stage,
   }
 
   frame = niri_capture_stage (stage, 0, 0,
-                              stage_width, capture_height, 1.0f,
-                              error);
+                              stage_width, capture_height,
+                              (gfloat) render_scale, error);
   if (!frame) {
     g_object_unref (keyboard);
     g_object_unref (pointer);
@@ -519,7 +537,11 @@ niri_start (GObject  *stage,
   }
 
   frame_data = g_bytes_get_data (frame, &frame_size);
-  if (!frame_data || frame_size < (gsize) stage_width * 4 * capture_height) {
+  frame_pixel_width = stage_width * render_scale;
+  frame_pixel_height = capture_height * render_scale;
+  frame_stride = frame_pixel_width * 4;
+  if (!frame_data ||
+      frame_size < (gsize) frame_stride * frame_pixel_height) {
     g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
                  "Capture returned an unexpectedly small buffer");
     g_object_unref (keyboard);
@@ -528,17 +550,21 @@ niri_start (GObject  *stage,
     return FALSE;
   }
 
-  g_message ("niri-panel: captured %dx%d panel (stage %dx%d)",
-             stage_width, capture_height, stage_width, stage_height);
+  g_message ("niri-panel: captured %dx%d panel at %dx "
+             "(stage %dx%d logical, buffer %dx%d)",
+             stage_width, capture_height, render_scale,
+             stage_width, stage_height,
+             frame_pixel_width, frame_pixel_height);
 
   if (!niri_wayland_present (wayland,
                              (guint) stage_width,
                              (guint) stage_height,
                              (guint) capture_height,
+                             (guint) render_scale,
                              frame_data,
-                             stage_width,
-                             capture_height,
-                             stage_width * 4,
+                             frame_pixel_width,
+                             frame_pixel_height,
+                             frame_stride,
                              error)) {
     g_object_unref (keyboard);
     g_object_unref (pointer);
@@ -547,7 +573,9 @@ niri_start (GObject  *stage,
   }
 
   p = g_new0 (Presenter, 1);
-  p->master = g_try_malloc0 ((gsize) stage_width * 4 * stage_height);
+  master_width = stage_width * render_scale;
+  master_height = stage_height * render_scale;
+  p->master = g_try_malloc0 ((gsize) master_width * 4 * master_height);
   if (!p->master) {
     g_set_error (error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
                  "Unable to allocate master frame buffer");
@@ -557,11 +585,11 @@ niri_start (GObject  *stage,
     niri_wayland_free (wayland);
     return FALSE;
   }
-  p->master_stride = stage_width * 4;
-  for (gint row = 0; row < capture_height; row++) {
+  p->master_stride = master_width * 4;
+  for (gint row = 0; row < frame_pixel_height; row++) {
     memcpy (p->master + (gsize) row * p->master_stride,
-            frame_data + (gsize) row * stage_width * 4,
-            (gsize) stage_width * 4);
+            frame_data + (gsize) row * frame_stride,
+            (gsize) frame_stride);
   }
 
   p->wayland = wayland;
@@ -572,6 +600,7 @@ niri_start (GObject  *stage,
   p->stage_width = stage_width;
   p->stage_height = stage_height;
   p->panel_height = capture_height;
+  p->render_scale = render_scale;
   p->input_full = FALSE;
 
   niri_wayland_set_pointer_callbacks (wayland, &pointer_callbacks, p);

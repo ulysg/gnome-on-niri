@@ -28,7 +28,9 @@ Key architecture:
   (keyboard keysyms are translated from the host XKB keymap), and input region /
   keyboard interactivity switches between panel-only/no keyboard focus normally and
   full-surface/exclusive only while modal/menu grabs are active. Activities workspace
-  dots are synced to Niri workspaces.
+  dots are synced to Niri workspaces. The launcher auto-detects the focused Niri
+  output (logical size, host scale, output name) and runs the headless shell at an
+  integer render scale >= the host scale.
 - GNOME Shell runs headless:
   `gnome-shell --headless --no-x11 --wayland --wayland-display=... --virtual-monitor WxH@60 --mode=niri-panel`.
 - The addon connects to the **host** Niri Wayland display via
@@ -70,11 +72,15 @@ Key architecture:
 ./bin/gnome-on-niri-panel   # run on host Niri (needs host WAYLAND_DISPLAY socket)
 ```
 
-Host launcher environment:
+Host launcher:
 
 ```sh
-NIRI_PANEL_WIDTH=1920 NIRI_PANEL_HEIGHT=1080 ./bin/gnome-on-niri-panel
+./bin/gnome-on-niri-panel
 ```
+
+Auto-detection uses `niri msg --json outputs`. Optional overrides:
+`NIRI_PANEL_WIDTH`/`NIRI_PANEL_HEIGHT` (logical), `NIRI_PANEL_SCALE`
+(render scale), `NIRI_PANEL_OUTPUT`, `NIRI_PANEL_NIRI_BIN`.
 
 Useful checks in the container (no host Wayland socket required):
 

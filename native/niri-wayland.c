@@ -23,6 +23,12 @@ typedef struct
   gboolean busy;
 } BufferSlot;
 
+typedef struct
+{
+  struct wl_output *output;
+  gchar *name;
+} NiriOutput;
+
 struct _NiriWayland
 {
   struct wl_display *display;
@@ -30,6 +36,7 @@ struct _NiriWayland
   struct wl_compositor *compositor;
   struct wl_shm *shm;
   struct zwlr_layer_shell_v1 *layer_shell;
+  GList *outputs;
 
   struct wl_surface *surface;
   struct zwlr_layer_surface_v1 *layer_surface;
@@ -37,6 +44,7 @@ struct _NiriWayland
 
   guint width;
   guint height;
+  guint render_scale;
   gboolean configured;
   gboolean committed;
 
@@ -379,6 +387,112 @@ static const struct wl_seat_listener seat_listener = {
 };
 
 static void
+output_geometry (void            *data,
+                 struct wl_output *output,
+                 int32_t          x,
+                 int32_t          y,
+                 int32_t          physical_width,
+                 int32_t          physical_height,
+                 int32_t          subpixel,
+                 const char      *make,
+                 const char      *model,
+                 int32_t          transform)
+{
+  (void) data;
+  (void) output;
+  (void) x;
+  (void) y;
+  (void) physical_width;
+  (void) physical_height;
+  (void) subpixel;
+  (void) make;
+  (void) model;
+  (void) transform;
+}
+
+static void
+output_mode (void            *data,
+             struct wl_output *output,
+             uint32_t          flags,
+             int32_t           width,
+             int32_t           height,
+             int32_t           refresh)
+{
+  (void) data;
+  (void) output;
+  (void) flags;
+  (void) width;
+  (void) height;
+  (void) refresh;
+}
+
+static void
+output_done (void            *data,
+             struct wl_output *output)
+{
+  (void) data;
+  (void) output;
+}
+
+static void
+output_scale (void            *data,
+              struct wl_output *output,
+              int32_t          factor)
+{
+  (void) data;
+  (void) output;
+  (void) factor;
+}
+
+static void
+output_name (void            *data,
+             struct wl_output *output,
+             const char      *name)
+{
+  NiriOutput *entry = data;
+
+  (void) output;
+  g_free (entry->name);
+  entry->name = g_strdup (name);
+}
+
+static void
+output_description (void            *data,
+                    struct wl_output *output,
+                    const char      *description)
+{
+  (void) data;
+  (void) output;
+  (void) description;
+}
+
+static const struct wl_output_listener output_listener = {
+  .geometry = output_geometry,
+  .mode = output_mode,
+  .done = output_done,
+  .scale = output_scale,
+  .name = output_name,
+  .description = output_description,
+};
+
+static struct wl_output *
+find_output (NiriWayland *self, const gchar *name)
+{
+  GList *l;
+
+  if (!name || !*name)
+    return NULL;
+
+  for (l = self->outputs; l; l = l->next) {
+    NiriOutput *entry = l->data;
+    if (g_strcmp0 (entry->name, name) == 0)
+      return entry->output;
+  }
+
+  return NULL;
+}
+
+static void
 registry_global (void               *data,
                  struct wl_registry *registry,
                  uint32_t            name,
@@ -397,6 +511,12 @@ registry_global (void               *data,
     self->layer_shell =
       wl_registry_bind (registry, name, &zwlr_layer_shell_v1_interface,
                         MIN (version, 4));
+  } else if (g_strcmp0 (interface, wl_output_interface.name) == 0) {
+    NiriOutput *entry = g_new0 (NiriOutput, 1);
+    entry->output = wl_registry_bind (registry, name, &wl_output_interface,
+                                      MIN (version, 4));
+    wl_output_add_listener (entry->output, &output_listener, entry);
+    self->outputs = g_list_append (self->outputs, entry);
   } else if (g_strcmp0 (interface, wl_seat_interface.name) == 0 && !self->seat) {
     self->seat = wl_registry_bind (registry, name, &wl_seat_interface,
                                    MIN (version, 4));
@@ -475,8 +595,8 @@ ensure_buffer_slot (NiriWayland *self,
                     BufferSlot  *slot,
                     GError     **error)
 {
-  guint width = self->width;
-  guint height = self->height;
+  guint width = self->width * self->render_scale;
+  guint height = self->height * self->render_scale;
   gint stride = (gint) width * 4;
   gsize size = (gsize) stride * height;
   guint8 *mapped;
@@ -521,9 +641,10 @@ static gboolean
 commit_frame (NiriWayland  *self,
               GError      **error)
 {
-  guint width = self->width;
-  guint height = self->height;
-  gint stride = (gint) width * 4;
+  guint scale = self->render_scale;
+  guint pixel_width = self->width * scale;
+  guint pixel_height = self->height * scale;
+  gint stride = (gint) pixel_width * 4;
   BufferSlot *slot = &self->buffers[0];
   guint8 *mapped;
   gint copy_width;
@@ -533,15 +654,16 @@ commit_frame (NiriWayland  *self,
   if (self->committed)
     return TRUE;
 
-  if (!self->surface || !self->configured || width == 0 || height == 0)
+  if (!self->surface || !self->configured ||
+      self->width == 0 || self->height == 0)
     return TRUE;
 
   if (!ensure_buffer_slot (self, slot, error))
     return FALSE;
 
   mapped = slot->data;
-  copy_width = MIN ((gint) width, self->frame_width);
-  copy_height = MIN ((gint) height, self->frame_height);
+  copy_width = MIN ((gint) pixel_width, self->frame_width);
+  copy_height = MIN ((gint) pixel_height, self->frame_height);
   if (self->frame && copy_width > 0 && copy_height > 0) {
     for (y = 0; y < copy_height; y++) {
       memcpy (mapped + (gsize) y * stride,
@@ -551,7 +673,8 @@ commit_frame (NiriWayland  *self,
   }
 
   wl_surface_attach (self->surface, slot->buffer, 0, 0);
-  wl_surface_damage (self->surface, 0, 0, (gint32) width, (gint32) height);
+  wl_surface_damage (self->surface, 0, 0,
+                     (gint32) self->width, (gint32) self->height);
   wl_surface_commit (self->surface);
   self->committed = TRUE;
   slot->busy = TRUE;
@@ -560,7 +683,9 @@ commit_frame (NiriWayland  *self,
     g_warning ("niri-panel: failed to flush Wayland commit: %s",
                g_strerror (errno));
 
-  g_message ("niri-panel: committed %ux%u layer surface", width, height);
+  g_message ("niri-panel: committed %ux%u layer surface at %ux "
+             "(buffer %ux%u)",
+             self->width, self->height, scale, pixel_width, pixel_height);
 
   return TRUE;
 }
@@ -796,6 +921,7 @@ niri_wayland_present (NiriWayland        *self,
                       guint               width,
                       guint               height,
                       guint               exclusive_height,
+                      guint               render_scale,
                       const guint8       *frame,
                       gint                frame_width,
                       gint                frame_height,
@@ -803,6 +929,7 @@ niri_wayland_present (NiriWayland        *self,
                       GError            **error)
 {
   struct wl_region *input_region;
+  struct wl_output *target_output;
 
   g_return_val_if_fail (self != NULL, FALSE);
   g_return_val_if_fail (error != NULL, FALSE);
@@ -826,6 +953,12 @@ niri_wayland_present (NiriWayland        *self,
     return FALSE;
   }
 
+  if (render_scale == 0) {
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                 "Invalid render scale %u", render_scale);
+    return FALSE;
+  }
+
   if (frame && frame_width > 0 && frame_height > 0) {
     gsize frame_size = (gsize) frame_stride * frame_height;
 
@@ -838,16 +971,20 @@ niri_wayland_present (NiriWayland        *self,
 
   self->width = width;
   self->height = height;
+  self->render_scale = render_scale;
   self->panel_height = exclusive_height;
   self->input_full = FALSE;
 
+  target_output = find_output (self, g_getenv ("NIRI_PANEL_OUTPUT"));
+
   self->surface = wl_compositor_create_surface (self->compositor);
   wl_surface_add_listener (self->surface, &surface_listener, self);
+  wl_surface_set_buffer_scale (self->surface, (gint32) render_scale);
 
   self->layer_surface =
     zwlr_layer_shell_v1_get_layer_surface (self->layer_shell,
                                            self->surface,
-                                           NULL,
+                                           target_output,
                                            ZWLR_LAYER_SHELL_V1_LAYER_TOP,
                                            "niri-panel");
   zwlr_layer_surface_v1_add_listener (self->layer_surface,
@@ -881,7 +1018,7 @@ niri_wayland_present (NiriWayland        *self,
   self->reserve_layer_surface =
     zwlr_layer_shell_v1_get_layer_surface (self->layer_shell,
                                            self->reserve_surface,
-                                           NULL,
+                                           target_output,
                                            ZWLR_LAYER_SHELL_V1_LAYER_TOP,
                                            "niri-panel-reserve");
   zwlr_layer_surface_v1_add_listener (self->reserve_layer_surface,
@@ -986,6 +1123,8 @@ niri_wayland_update_frame (NiriWayland  *self,
 {
   BufferSlot *slot = NULL;
   guint8 *mapped;
+  gint pixel_width;
+  gint pixel_height;
   gint stride;
   guint i;
 
@@ -1021,9 +1160,11 @@ niri_wayland_update_frame (NiriWayland  *self,
   if (!ensure_buffer_slot (self, slot, error))
     return FALSE;
 
-  stride = (gint) self->width * 4;
+  pixel_width = (gint) self->width * (gint) self->render_scale;
+  pixel_height = (gint) self->height * (gint) self->render_scale;
+  stride = pixel_width * 4;
   mapped = slot->data;
-  memcpy (mapped, pixels, (gsize) stride * self->height);
+  memcpy (mapped, pixels, (gsize) stride * pixel_height);
 
   wl_surface_attach (self->surface, slot->buffer, 0, 0);
   wl_surface_damage (self->surface, x, y, width, height);
@@ -1142,6 +1283,14 @@ niri_wayland_free (NiriWayland *self)
     wl_compositor_destroy (self->compositor);
   if (self->shm)
     wl_shm_destroy (self->shm);
+  for (GList *l = self->outputs; l; l = l->next) {
+    NiriOutput *entry = l->data;
+    if (entry->output)
+      wl_output_destroy (entry->output);
+    g_free (entry->name);
+    g_free (entry);
+  }
+  g_list_free (self->outputs);
   if (self->registry)
     wl_registry_destroy (self->registry);
 

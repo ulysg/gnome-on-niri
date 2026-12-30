@@ -42,21 +42,110 @@ if [[ ! -S "$HOST_WAYLAND_PATH" ]]; then
     exit 1
 fi
 
-WIDTH="${NIRI_PANEL_WIDTH:-1920}"
-HEIGHT="${NIRI_PANEL_HEIGHT:-1080}"
+WIDTH="${NIRI_PANEL_WIDTH:-}"
+HEIGHT="${NIRI_PANEL_HEIGHT:-}"
+SCALE="${NIRI_PANEL_SCALE:-}"
+OUTPUT="${NIRI_PANEL_OUTPUT:-}"
+HOST_SCALE=""
+NIRI_BIN="${NIRI_PANEL_NIRI_BIN:-niri}"
+
+if [[ -z "$WIDTH" || -z "$HEIGHT" ]] &&
+   command -v "$NIRI_BIN" >/dev/null 2>&1 &&
+   command -v python3 >/dev/null 2>&1; then
+    DETECTED="$("$NIRI_BIN" msg --json outputs 2>/dev/null | python3 -c '
+import json, math, sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+
+outputs = list(data.values()) if isinstance(data, dict) else data
+outputs = [o for o in outputs if isinstance(o, dict) and o.get("logical")]
+if not outputs:
+    sys.exit(1)
+
+output = next((o for o in outputs if o.get("focused")), None)
+if output is None:
+    output = next((o for o in outputs if o.get("active_workspace_id") is not None),
+                  outputs[0])
+
+logical = output.get("logical") or {}
+width = logical.get("width")
+height = logical.get("height")
+scale = output.get("scale") or logical.get("scale") or 1.0
+scale = float(scale)
+
+if not width or not height:
+    modes = output.get("modes") or []
+    index = output.get("current_mode")
+    if isinstance(index, int) and 0 <= index < len(modes):
+        mode = modes[index]
+        width = mode.get("width")
+        height = mode.get("height")
+        if width and height:
+            width = int(round(width / scale))
+            height = int(round(height / scale))
+
+if not width or not height:
+    sys.exit(1)
+
+render_scale = max(1, int(math.ceil(scale - 1e-6)))
+name = output.get("name") or ""
+print(int(width), int(height), render_scale, scale, name)
+' 2>/dev/null || true)"
+    if [[ -n "$DETECTED" ]]; then
+        read -r DETECTED_WIDTH DETECTED_HEIGHT DETECTED_SCALE HOST_SCALE DETECTED_OUTPUT <<<"$DETECTED"
+        WIDTH="${WIDTH:-$DETECTED_WIDTH}"
+        HEIGHT="${HEIGHT:-$DETECTED_HEIGHT}"
+        SCALE="${SCALE:-$DETECTED_SCALE}"
+        OUTPUT="${OUTPUT:-$DETECTED_OUTPUT}"
+    fi
+fi
+
+WIDTH="${WIDTH:-1920}"
+HEIGHT="${HEIGHT:-1080}"
+SCALE="${SCALE:-1}"
 INNER_DISPLAY="${NIRI_PANEL_INNER_DISPLAY:-gnome-panel-inner}"
+
+if ! [[ "$WIDTH" =~ ^[0-9]+$ && "$HEIGHT" =~ ^[0-9]+$ &&
+         "$SCALE" =~ ^[0-9]+$ ]] || [[ "$WIDTH" -le 0 || "$HEIGHT" -le 0 || "$SCALE" -le 0 ]]; then
+    echo "gnome-on-niri: invalid output geometry: ${WIDTH}x${HEIGHT} at ${SCALE}x" >&2
+    exit 1
+fi
+
+VIRTUAL_WIDTH=$((WIDTH * SCALE))
+VIRTUAL_HEIGHT=$((HEIGHT * SCALE))
+
+if [[ -n "$HOST_SCALE" ]]; then
+    echo "gnome-on-niri: output ${OUTPUT:-?} is ${WIDTH}x${HEIGHT} logical at host scale ${HOST_SCALE}; rendering at ${SCALE}x (${VIRTUAL_WIDTH}x${VIRTUAL_HEIGHT})" >&2
+else
+    echo "gnome-on-niri: virtual output ${WIDTH}x${HEIGHT} logical, rendering at ${SCALE}x (${VIRTUAL_WIDTH}x${VIRTUAL_HEIGHT})" >&2
+fi
+
+export NIRI_PANEL_OUTPUT="$OUTPUT"
+
+# Headless Mutter has no physical monitor size, so set its scale explicitly
+# through an isolated keyfile GSettings store to avoid touching user settings.
+CONFIG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gnome-on-niri.XXXXXX")"
+trap 'rm -rf "$CONFIG_DIR"' EXIT INT TERM
+mkdir -p "$CONFIG_DIR/glib-2.0/settings"
+printf '[org/gnome/desktop/interface]\nscaling-factor=%s\n' "$SCALE" \
+    > "$CONFIG_DIR/glib-2.0/settings/keyfile"
+export XDG_CONFIG_HOME="$CONFIG_DIR"
+export GSETTINGS_BACKEND=keyfile
 
 SHELL_ARGS=(
     --headless
     --no-x11
     --wayland
     --wayland-display="$INNER_DISPLAY"
-    --virtual-monitor "${WIDTH}x${HEIGHT}@60"
+    --virtual-monitor "${VIRTUAL_WIDTH}x${VIRTUAL_HEIGHT}@60"
     --mode=niri-panel
 )
 
 if [[ "${NIRI_PANEL_SHARED_BUS:-0}" != "1" ]] && command -v dbus-run-session >/dev/null 2>&1; then
-    exec dbus-run-session -- "$GNOME_SHELL" "${SHELL_ARGS[@]}"
+    dbus-run-session -- "$GNOME_SHELL" "${SHELL_ARGS[@]}"
 else
-    exec "$GNOME_SHELL" "${SHELL_ARGS[@]}"
+    "$GNOME_SHELL" "${SHELL_ARGS[@]}"
 fi
