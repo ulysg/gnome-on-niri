@@ -11,13 +11,21 @@
   "showWelcomeDialog": false,
   "isLocked": false,
   "components": [],
-  "enabledExtensions": ["niri-panel@local"],
+  "enabledExtensions": [
+    "niri-panel@local"
+  ],
   "stylesheetName": "gnome-shell.css",
   "colorScheme": "prefer-dark",
   "panel": {
-    "left": [],
-    "center": ["dateMenu"],
-    "right": ["quickSettings"]
+    "left": [
+      "activities"
+    ],
+    "center": [
+      "dateMenu"
+    ],
+    "right": [
+      "quickSettings"
+    ]
   },
   "panelStyle": null
 }

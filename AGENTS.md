@@ -17,7 +17,8 @@ Key architecture:
     `Niri-1.0.typelib`). It captures raw BGRA from the headless Clutter stage,
     owns the Niri layer-shell surfaces, and later handles input.
   - `extension/niri-panel@local/`: tiny GJS extension (hides background, waits
-    for startup, starts the native presenter in `niri-panel` mode).
+    for startup, starts the native presenter in `niri-panel` mode, and syncs
+    the Activities workspace dots with Niri via `niri msg --json event-stream`).
   - `share/gnome-shell/modes/niri-panel.json`: custom GNOME Shell session mode.
   - `bin/gnome-on-niri-panel`: launcher.
   - `scripts/build.sh`: builds the native addon (and optionally the submodules).
@@ -25,7 +26,8 @@ Key architecture:
   exclusive-zone reservation works, live raw capture updates on stage paint,
   pointer input is forwarded via a Clutter virtual pointer, and input region
   switches between panel-only and full-surface while modal/menu grabs are active.
-  Keyboard input is not implemented yet.
+  Activities workspace dots are synced to Niri workspaces. Keyboard input is not
+  implemented yet.
 - GNOME Shell runs headless:
   `gnome-shell --headless --no-x11 --wayland --wayland-display=... --virtual-monitor WxH@60 --mode=niri-panel`.
 - The addon connects to the **host** Niri Wayland display via

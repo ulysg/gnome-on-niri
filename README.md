@@ -13,7 +13,9 @@ Presents the original GNOME Shell top bar as a Wayland layer-shell surface on
 - input region is panel-only normally and full-surface while a menu/modal grab is
   active (so click-outside closes menus);
 - reserves the panel height with a separate transparent layer surface using
-  `exclusive_zone` (top-anchored, no scaling/multi-output yet).
+  `exclusive_zone` (top-anchored, no scaling/multi-output yet);
+- shows GNOME's Activities workspace dots synced to Niri workspaces via
+  `niri msg --json event-stream`.
 
 `gnome-shell/` and `mutter/` are pristine submodules pinned to tag **51.2**.
 All our code lives in the parent repository.
@@ -65,3 +67,5 @@ It runs `gnome-shell` headless in a private session bus by default
 - Assumes one top-anchored panel at scale 1 and a virtual monitor matching the
   host output size.
 - Exclusive-zone height is fixed to the initial panel height.
+- Workspace indicator requires the `niri` CLI in `PATH` and `NIRI_SOCKET` in the
+  shell environment (`NIRI_PANEL_NIRI_BIN` can override the binary).
