@@ -26,8 +26,8 @@ Key architecture:
   exclusive-zone reservation works, live raw capture updates on stage paint,
   pointer and keyboard input are forwarded via Clutter virtual input devices
   (keyboard keysyms are translated from the host XKB keymap), and input region /
-  keyboard interactivity switches between panel-only/on-demand and
-  full-surface/exclusive while modal/menu grabs are active. Activities workspace
+  keyboard interactivity switches between panel-only/no keyboard focus normally and
+  full-surface/exclusive only while modal/menu grabs are active. Activities workspace
   dots are synced to Niri workspaces.
 - GNOME Shell runs headless:
   `gnome-shell --headless --no-x11 --wayland --wayland-display=... --virtual-monitor WxH@60 --mode=niri-panel`.

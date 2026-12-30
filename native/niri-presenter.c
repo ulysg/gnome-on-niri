@@ -5,6 +5,7 @@
 #include <clutter/clutter.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
+#include <mtk/mtk.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 typedef struct
@@ -18,8 +19,15 @@ typedef struct
   guint32 pressed_keys[32];
   guint n_pressed_keys;
 
+  guint8 *master;
+  gint master_stride;
+  gboolean damage_valid;
+  gboolean damage_full;
+  MtkRectangle damage;
+
   guint tick_id;
   gulong after_paint_id;
+  gulong paint_view_id;
 
   gint stage_width;
   gint stage_height;
@@ -226,6 +234,53 @@ static const NiriWaylandKeyboardCallbacks keyboard_callbacks = {
 };
 
 static void
+on_stage_paint_view (ClutterStage     *stage,
+                     ClutterStageView *view,
+                     MtkRegion        *redraw_clip,
+                     ClutterFrame     *frame,
+                     gpointer          user_data)
+{
+  Presenter *p = user_data;
+  MtkRectangle rect;
+
+  (void) stage;
+  (void) view;
+  (void) frame;
+
+  if (p->damage_full)
+    return;
+
+  if (!redraw_clip) {
+    p->damage_full = TRUE;
+    return;
+  }
+
+  rect = mtk_region_get_extents (redraw_clip);
+  rect.x = CLAMP (rect.x, 0, p->stage_width);
+  rect.y = CLAMP (rect.y, 0, p->stage_height);
+  if (rect.x + rect.width > p->stage_width)
+    rect.width = p->stage_width - rect.x;
+  if (rect.y + rect.height > p->stage_height)
+    rect.height = p->stage_height - rect.y;
+  if (rect.width <= 0 || rect.height <= 0)
+    return;
+
+  if (!p->damage_valid) {
+    p->damage = rect;
+    p->damage_valid = TRUE;
+  } else {
+    gint x1 = MIN (p->damage.x, rect.x);
+    gint y1 = MIN (p->damage.y, rect.y);
+    gint x2 = MAX (p->damage.x + p->damage.width, rect.x + rect.width);
+    gint y2 = MAX (p->damage.y + p->damage.height, rect.y + rect.height);
+    p->damage.x = x1;
+    p->damage.y = y1;
+    p->damage.width = x2 - x1;
+    p->damage.height = y2 - y1;
+  }
+}
+
+static void
 on_stage_after_paint (ClutterStage     *stage,
                       ClutterStageView *view,
                       ClutterFrame     *frame,
@@ -268,30 +323,73 @@ tick_cb (gpointer user_data)
   }
 
   if (p->dirty && !niri_wayland_is_buffer_busy (p->wayland)) {
-    gboolean full = modal;
-    gint capture_height = full ? p->stage_height : p->panel_height;
+    gint cap_x, cap_y, cap_w, cap_h;
+    gint row;
     g_autoptr (GBytes) bytes = NULL;
     gsize size;
     const guint8 *data;
 
     p->dirty = FALSE;
 
+    if (p->damage_valid && !p->damage_full) {
+      cap_x = p->damage.x;
+      cap_y = p->damage.y;
+      cap_w = p->damage.width;
+      cap_h = p->damage.height;
+    } else if (p->damage_full) {
+      cap_x = 0;
+      cap_y = 0;
+      cap_w = p->stage_width;
+      cap_h = p->stage_height;
+    } else {
+      /* Fallback refresh (e.g. clock) without a recorded redraw clip. */
+      cap_x = 0;
+      cap_y = 0;
+      cap_w = p->stage_width;
+      cap_h = p->panel_height;
+    }
+
+    cap_x = CLAMP (cap_x, 0, p->stage_width);
+    cap_y = CLAMP (cap_y, 0, p->stage_height);
+    cap_w = MIN (cap_w, p->stage_width - cap_x);
+    cap_h = MIN (cap_h, p->stage_height - cap_y);
+    if (cap_w <= 0 || cap_h <= 0) {
+      p->damage_valid = FALSE;
+      p->damage_full = FALSE;
+      return G_SOURCE_CONTINUE;
+    }
+
     bytes = niri_capture_stage (G_OBJECT (p->stage),
-                                0, 0,
-                                p->stage_width, capture_height,
+                                cap_x, cap_y, cap_w, cap_h,
                                 1.0f, &error);
     if (!bytes) {
       g_warning ("niri-panel: capture failed: %s", error->message);
       g_clear_error (&error);
+      p->damage_valid = FALSE;
+      p->damage_full = FALSE;
       return G_SOURCE_CONTINUE;
     }
 
     data = g_bytes_get_data (bytes, &size);
-    if (!niri_wayland_update_frame (p->wayland,
-                                    data,
-                                    p->stage_width, capture_height,
-                                    p->stage_width * 4,
-                                    full, &error)) {
+    if (!data || size < (gsize) cap_w * 4 * cap_h) {
+      g_warning ("niri-panel: capture returned an unexpectedly small buffer");
+      p->damage_valid = FALSE;
+      p->damage_full = FALSE;
+      return G_SOURCE_CONTINUE;
+    }
+
+    for (row = 0; row < cap_h; row++) {
+      memcpy (p->master + (gsize) (cap_y + row) * p->master_stride +
+              (gsize) cap_x * 4,
+              data + (gsize) row * cap_w * 4,
+              (gsize) cap_w * 4);
+    }
+    p->damage_valid = FALSE;
+    p->damage_full = FALSE;
+
+    if (!niri_wayland_update_frame (p->wayland, p->master,
+                                    cap_x, cap_y, cap_w, cap_h,
+                                    &error)) {
       g_warning ("niri-panel: frame update failed: %s", error->message);
       g_clear_error (&error);
       return G_SOURCE_CONTINUE;
@@ -449,6 +547,23 @@ niri_start (GObject  *stage,
   }
 
   p = g_new0 (Presenter, 1);
+  p->master = g_try_malloc0 ((gsize) stage_width * 4 * stage_height);
+  if (!p->master) {
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
+                 "Unable to allocate master frame buffer");
+    g_free (p);
+    g_object_unref (keyboard);
+    g_object_unref (pointer);
+    niri_wayland_free (wayland);
+    return FALSE;
+  }
+  p->master_stride = stage_width * 4;
+  for (gint row = 0; row < capture_height; row++) {
+    memcpy (p->master + (gsize) row * p->master_stride,
+            frame_data + (gsize) row * stage_width * 4,
+            (gsize) stage_width * 4);
+  }
+
   p->wayland = wayland;
   p->stage = clutter_stage;
   p->panel = panel_actor;
@@ -465,6 +580,9 @@ niri_start (GObject  *stage,
   p->after_paint_id =
     g_signal_connect (clutter_stage, "after-paint",
                       G_CALLBACK (on_stage_after_paint), p);
+  p->paint_view_id =
+    g_signal_connect (clutter_stage, "paint-view",
+                      G_CALLBACK (on_stage_paint_view), p);
   p->tick_id = g_timeout_add (30, tick_cb, p);
 
   presenter = p;
@@ -488,6 +606,10 @@ niri_stop (void)
     g_signal_handler_disconnect (p->stage, p->after_paint_id);
     p->after_paint_id = 0;
   }
+  if (p->paint_view_id) {
+    g_signal_handler_disconnect (p->stage, p->paint_view_id);
+    p->paint_view_id = 0;
+  }
   release_pressed_keys (p, 0);
   if (p->keyboard) {
     g_object_unref (p->keyboard);
@@ -499,5 +621,6 @@ niri_stop (void)
   }
 
   niri_wayland_free (p->wayland);
+  g_free (p->master);
   g_free (p);
 }

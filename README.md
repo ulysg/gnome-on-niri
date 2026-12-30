@@ -65,8 +65,9 @@ It runs `gnome-shell` headless in a private session bus by default
 
 - Pointer and basic keyboard input work; IME/compose/dead-key and advanced
   keyboard features are not handled yet.
-- Live capture is throttled to ~30 Hz; modal/full-screen capture can be heavy
-  until damage-region optimization is added.
+- Live capture is throttled to ~30 Hz and uses Clutter redraw-clip damage
+  regions to capture only changed rectangles; the full SHM buffer is still
+  uploaded from a master image each commit.
 - Assumes one top-anchored panel at scale 1 and a virtual monitor matching the
   host output size.
 - Exclusive-zone height is fixed to the initial panel height.

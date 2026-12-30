@@ -46,13 +46,13 @@ void niri_wayland_set_keyboard_callbacks (NiriWayland                         *s
 
 gboolean niri_wayland_is_buffer_busy (NiriWayland *self);
 
-gboolean niri_wayland_update_frame (NiriWayland        *self,
-                                    const guint8       *frame,
-                                    gint                frame_width,
-                                    gint                frame_height,
-                                    gint                frame_stride,
-                                    gboolean            full_frame,
-                                    GError            **error);
+gboolean niri_wayland_update_frame (NiriWayland  *self,
+                                    const guint8 *pixels,
+                                    gint          x,
+                                    gint          y,
+                                    gint          width,
+                                    gint          height,
+                                    GError      **error);
 
 gboolean niri_wayland_set_input_full (NiriWayland  *self,
                                       gboolean      full,

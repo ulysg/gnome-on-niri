@@ -21,7 +21,6 @@ typedef struct
   gpointer data;
   gsize size;
   gboolean busy;
-  gboolean full_content;
 } BufferSlot;
 
 struct _NiriWayland
@@ -63,7 +62,6 @@ struct _NiriWayland
 
   guint panel_height;
   gboolean input_full;
-  gboolean last_full_content;
 
   struct wl_seat *seat;
   struct wl_pointer *pointer;
@@ -510,7 +508,6 @@ ensure_buffer_slot (NiriWayland *self,
   memset (mapped, 0, size);
   slot->data = mapped;
   slot->size = size;
-  slot->full_content = FALSE;
 
   slot->pool = wl_shm_create_pool (self->shm, slot->fd, (gint32) size);
   slot->buffer = wl_shm_pool_create_buffer (slot->pool, 0,
@@ -552,9 +549,6 @@ commit_frame (NiriWayland  *self,
               (gsize) copy_width * 4);
     }
   }
-
-  slot->full_content = copy_height >= (gint) height;
-  self->last_full_content = slot->full_content;
 
   wl_surface_attach (self->surface, slot->buffer, 0, 0);
   wl_surface_damage (self->surface, 0, 0, (gint32) width, (gint32) height);
@@ -869,7 +863,7 @@ niri_wayland_present (NiriWayland        *self,
   zwlr_layer_surface_v1_set_exclusive_zone (self->layer_surface, -1);
   zwlr_layer_surface_v1_set_keyboard_interactivity (
     self->layer_surface,
-    ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
+    ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
   zwlr_layer_surface_v1_set_size (self->layer_surface, width, height);
 
   /* Start with the panel strip receiving input; the rest is click-through. */
@@ -982,27 +976,37 @@ niri_wayland_is_buffer_busy (NiriWayland *self)
 }
 
 gboolean
-niri_wayland_update_frame (NiriWayland        *self,
-                           const guint8       *frame,
-                           gint                frame_width,
-                           gint                frame_height,
-                           gint                frame_stride,
-                           gboolean            full_frame,
-                           GError            **error)
+niri_wayland_update_frame (NiriWayland  *self,
+                           const guint8 *pixels,
+                           gint          x,
+                           gint          y,
+                           gint          width,
+                           gint          height,
+                           GError      **error)
 {
   BufferSlot *slot = NULL;
-  gint stride;
-  gint copy_width;
-  gint copy_height;
-  gint y;
   guint8 *mapped;
+  gint stride;
   guint i;
-  gboolean damage_full;
 
   g_return_val_if_fail (self != NULL, FALSE);
   g_return_val_if_fail (error != NULL, FALSE);
 
   if (!self->surface || !self->configured || !self->committed)
+    return TRUE;
+
+  if (!pixels || width <= 0 || height <= 0)
+    return TRUE;
+
+  if (x < 0)
+    x = 0;
+  if (y < 0)
+    y = 0;
+  if (x + width > (gint) self->width)
+    width = (gint) self->width - x;
+  if (y + height > (gint) self->height)
+    height = (gint) self->height - y;
+  if (width <= 0 || height <= 0)
     return TRUE;
 
   for (i = 0; i < G_N_ELEMENTS (self->buffers); i++) {
@@ -1014,58 +1018,17 @@ niri_wayland_update_frame (NiriWayland        *self,
   if (!slot)
     return TRUE;
 
-  if (!frame || frame_width <= 0 || frame_height <= 0 ||
-      frame_stride < frame_width * 4) {
-    g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
-                 "Invalid frame update");
-    return FALSE;
-  }
-
   if (!ensure_buffer_slot (self, slot, error))
     return FALSE;
 
   stride = (gint) self->width * 4;
-  copy_width = MIN ((gint) self->width, frame_width);
-  copy_height = MIN ((gint) self->height, frame_height);
   mapped = slot->data;
-
-  if (!full_frame)
-    copy_height = MIN (copy_height, (gint) self->panel_height);
-
-  /* Damage the whole surface whenever content below the panel was or is
-   * potentially non-transparent (old/different SHM buffer). */
-  damage_full = full_frame || slot->full_content ||
-                self->last_full_content;
-
-  if (full_frame) {
-    if (copy_width < (gint) self->width ||
-        copy_height < (gint) self->height)
-      memset (mapped, 0, slot->size);
-    slot->full_content = TRUE;
-  } else if (slot->full_content) {
-    gint clear_start = MIN ((gint) self->panel_height,
-                            (gint) self->height);
-    memset (mapped + (gsize) clear_start * stride, 0,
-            (gsize) ((gint) self->height - clear_start) * stride);
-    slot->full_content = FALSE;
-  }
-
-  for (y = 0; y < copy_height; y++) {
-    memcpy (mapped + (gsize) y * stride,
-            frame + (gsize) y * frame_stride,
-            (gsize) copy_width * 4);
-  }
+  memcpy (mapped, pixels, (gsize) stride * self->height);
 
   wl_surface_attach (self->surface, slot->buffer, 0, 0);
-  if (damage_full)
-    wl_surface_damage (self->surface, 0, 0,
-                       (gint32) self->width, (gint32) self->height);
-  else
-    wl_surface_damage (self->surface, 0, 0,
-                       (gint32) self->width, (gint32) copy_height);
+  wl_surface_damage (self->surface, x, y, width, height);
   wl_surface_commit (self->surface);
   slot->busy = TRUE;
-  self->last_full_content = slot->full_content;
 
   if (wl_display_flush (self->display) < 0 && errno != EAGAIN)
     g_warning ("niri-panel: failed to flush frame update: %s",
@@ -1103,7 +1066,7 @@ niri_wayland_set_input_full (NiriWayland  *self,
   zwlr_layer_surface_v1_set_keyboard_interactivity (
     self->layer_surface,
     full ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
-         : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
+         : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
   wl_surface_commit (self->surface);
   self->input_full = full;
 
