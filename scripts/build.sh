@@ -30,7 +30,7 @@ build_native() {
 }
 
 build_shell_from_source() {
-    export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+    export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig:${PKG_CONFIG_PATH:-}"
     export LD_LIBRARY_PATH="$PREFIX/lib:$PREFIX/lib/mutter-51:$PREFIX/lib/gnome-shell:${LD_LIBRARY_PATH:-}"
     export GI_TYPELIB_PATH="$PREFIX/lib:$PREFIX/lib/mutter-51:$PREFIX/lib/gnome-shell:${GI_TYPELIB_PATH:-}"
 
@@ -38,13 +38,14 @@ build_shell_from_source() {
         meson setup "$BUILD/mutter" "$ROOT/mutter" \
             --prefix="$PREFIX" \
             --libdir=lib \
-            -Dtests=false \
+            -Dtests=disabled \
             -Ddocs=false \
             -Dcogl_tests=false \
             -Dclutter_tests=false \
             -Dmutter_tests=false \
             -Dinstalled_tests=false \
-            -Dxwayland=false
+            -Dxwayland=false \
+            -Dudev_dir="$PREFIX/lib/udev"
     fi
     ninja -C "$BUILD/mutter" install
 

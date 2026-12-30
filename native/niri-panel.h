@@ -15,6 +15,8 @@ void niri_set_input_rect (gint x,
                           gint width,
                           gint height);
 
+void niri_clear_keyboard_focus (void);
+
 GBytes *niri_capture_stage (GObject  *stage,
                             gint      x,
                             gint      y,

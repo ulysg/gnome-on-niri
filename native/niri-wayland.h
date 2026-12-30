@@ -59,6 +59,9 @@ gboolean niri_wayland_set_input_full (NiriWayland  *self,
                                       gboolean      full,
                                       GError      **error);
 
+void niri_wayland_set_keyboard_on_demand (NiriWayland *self,
+                                          gboolean     active);
+
 void niri_wayland_set_input_rect (NiriWayland *self,
                                   gint         x,
                                   gint         y,

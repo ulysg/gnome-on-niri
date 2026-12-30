@@ -18,6 +18,8 @@ typedef struct
 
   guint32 pressed_keys[32];
   guint n_pressed_keys;
+  guint32 pressed_buttons[8];
+  guint n_pressed_buttons;
 
   guint8 *master;
   gint master_stride;
@@ -36,11 +38,55 @@ typedef struct
 
   gboolean dirty;
   gboolean input_full;
+  gboolean pointer_inside;
+  gboolean keyboard_on_demand;
+  gboolean keyboard_clearing;
+  guint keyboard_reenable_id;
   gboolean logged_update;
   guint tick_count;
 } Presenter;
 
 static Presenter *presenter = NULL;
+
+static void
+update_keyboard_interactivity (Presenter *p)
+{
+  gboolean want;
+
+  if (!p || !p->wayland)
+    return;
+
+  want = !p->keyboard_clearing && (p->input_full || p->pointer_inside);
+  if (want == p->keyboard_on_demand)
+    return;
+
+  p->keyboard_on_demand = want;
+  niri_wayland_set_keyboard_on_demand (p->wayland, want);
+}
+
+static gboolean
+keyboard_reenable_cb (gpointer user_data)
+{
+  Presenter *p = user_data;
+
+  p->keyboard_reenable_id = 0;
+  p->keyboard_clearing = FALSE;
+  update_keyboard_interactivity (p);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+clear_keyboard_focus (Presenter *p)
+{
+  if (p->keyboard_reenable_id) {
+    g_source_remove (p->keyboard_reenable_id);
+    p->keyboard_reenable_id = 0;
+  }
+
+  p->keyboard_clearing = TRUE;
+  update_keyboard_interactivity (p);
+  p->keyboard_reenable_id = g_timeout_add (50, keyboard_reenable_cb, p);
+}
 
 static guint64
 event_time_us (guint32 time_ms)
@@ -66,6 +112,25 @@ evdev_button_to_clutter (guint32 evdev_button)
 }
 
 static void
+release_pressed_buttons (Presenter *p, guint32 time)
+{
+  guint i;
+
+  if (!p->pointer) {
+    p->n_pressed_buttons = 0;
+    return;
+  }
+
+  for (i = 0; i < p->n_pressed_buttons; i++) {
+    clutter_virtual_input_device_notify_button (
+      p->pointer, event_time_us (time),
+      evdev_button_to_clutter (p->pressed_buttons[i]),
+      CLUTTER_BUTTON_STATE_RELEASED);
+  }
+  p->n_pressed_buttons = 0;
+}
+
+static void
 pointer_motion_cb (gpointer user_data,
                    guint32  time,
                    gdouble  x,
@@ -76,6 +141,8 @@ pointer_motion_cb (gpointer user_data,
   if (!p->pointer)
     return;
 
+  p->pointer_inside = TRUE;
+  update_keyboard_interactivity (p);
   clutter_virtual_input_device_notify_absolute_motion (p->pointer,
                                                        event_time_us (time),
                                                        x, y);
@@ -89,9 +156,29 @@ pointer_button_cb (gpointer user_data,
                    gboolean pressed)
 {
   Presenter *p = user_data;
+  guint i;
+  gboolean known = FALSE;
 
   if (!p->pointer)
     return;
+
+  for (i = 0; i < p->n_pressed_buttons; i++) {
+    if (p->pressed_buttons[i] == button) {
+      known = TRUE;
+      break;
+    }
+  }
+
+  if (pressed) {
+    if (known)
+      return;
+    if (p->n_pressed_buttons < G_N_ELEMENTS (p->pressed_buttons))
+      p->pressed_buttons[p->n_pressed_buttons++] = button;
+  } else {
+    if (!known)
+      return;
+    p->pressed_buttons[i] = p->pressed_buttons[--p->n_pressed_buttons];
+  }
 
   clutter_virtual_input_device_notify_button (
     p->pointer,
@@ -144,6 +231,9 @@ pointer_leave_cb (gpointer user_data)
 {
   Presenter *p = user_data;
 
+  p->pointer_inside = FALSE;
+  update_keyboard_interactivity (p);
+  release_pressed_buttons (p, 0);
   park_pointer (p->pointer, p->stage_width, p->stage_height);
   p->dirty = TRUE;
 }
@@ -238,6 +328,12 @@ keyboard_leave_cb (gpointer user_data)
   Presenter *p = user_data;
 
   release_pressed_keys (p, 0);
+  if (p->input_full && p->keyboard) {
+    clutter_virtual_input_device_notify_keyval (
+      p->keyboard, 0, XKB_KEY_Escape, CLUTTER_KEY_STATE_PRESSED);
+    clutter_virtual_input_device_notify_keyval (
+      p->keyboard, 0, XKB_KEY_Escape, CLUTTER_KEY_STATE_RELEASED);
+  }
   p->dirty = TRUE;
 }
 
@@ -332,6 +428,16 @@ tick_cb (gpointer user_data)
       p->dirty = TRUE;
       g_message ("niri-panel: input region %s",
                  modal ? "full (modal)" : "panel only");
+      if (modal) {
+        if (p->keyboard_reenable_id) {
+          g_source_remove (p->keyboard_reenable_id);
+          p->keyboard_reenable_id = 0;
+        }
+        p->keyboard_clearing = FALSE;
+        update_keyboard_interactivity (p);
+      } else {
+        clear_keyboard_focus (p);
+      }
     }
   }
 
@@ -654,7 +760,12 @@ niri_stop (void)
     g_signal_handler_disconnect (p->stage, p->paint_view_id);
     p->paint_view_id = 0;
   }
+  if (p->keyboard_reenable_id) {
+    g_source_remove (p->keyboard_reenable_id);
+    p->keyboard_reenable_id = 0;
+  }
   release_pressed_keys (p, 0);
+  release_pressed_buttons (p, 0);
   if (p->keyboard) {
     g_object_unref (p->keyboard);
     p->keyboard = NULL;
@@ -679,4 +790,13 @@ niri_set_input_rect (gint x,
     return;
 
   niri_wayland_set_input_rect (presenter->wayland, x, y, width, height);
+}
+
+void
+niri_clear_keyboard_focus (void)
+{
+  if (!presenter)
+    return;
+
+  clear_keyboard_focus (presenter);
 }

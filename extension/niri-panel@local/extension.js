@@ -4,6 +4,7 @@ import GLib from 'gi://GLib';
 import Niri from 'gi://Niri';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as SystemActions from 'resource:///org/gnome/shell/misc/systemActions.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
@@ -178,6 +179,8 @@ export default class NiriPanelExtension extends Extension {
         this._brightnessTimerId = 0;
         this._overview = null;
         this._originalOverviewToggle = null;
+        this._originalUpdateHotCorners = null;
+        this._originalCheckHoveredMenu = null;
         this._activitiesScrollId = 0;
         this._workspaceScrollLocked = false;
         this._workspaceScrollCooldownId = 0;
@@ -188,6 +191,8 @@ export default class NiriPanelExtension extends Extension {
         this._setupVolumeOSD();
         this._setupBrightnessOSD();
         this._setupOverview();
+        this._disableHotCorners();
+        this._disableMenuHoverSwitch();
         this._setupWorkspaceScroll();
         this._started = false;
         this._hidden = [];
@@ -297,8 +302,24 @@ export default class NiriPanelExtension extends Extension {
         this._originalOverviewToggle = Main.overview.toggle;
         Main.overview.toggle = () => {
             const niriBin = GLib.getenv('NIRI_PANEL_NIRI_BIN') || 'niri';
+            Niri.clear_keyboard_focus();
             spawnHostCommand([niriBin, 'msg', 'action', 'toggle-overview']);
         };
+    }
+
+    _disableHotCorners() {
+        const layoutManager = Main.layoutManager;
+        this._originalUpdateHotCorners = layoutManager._updateHotCorners;
+        layoutManager._updateHotCorners = () => {
+            layoutManager._destroyHotCorners();
+        };
+        layoutManager._destroyHotCorners();
+    }
+
+    _disableMenuHoverSwitch() {
+        const proto = PopupMenu.PopupMenuManager.prototype;
+        this._originalCheckHoveredMenu = proto._checkHoveredMenu;
+        proto._checkHoveredMenu = () => {};
     }
 
     _setupWorkspaceScroll() {
@@ -692,6 +713,15 @@ export default class NiriPanelExtension extends Extension {
                     workspace.is_focused = workspace.id === id;
             }
             this._applyNiriWorkspaces();
+        } else if (event.WindowFocusChanged) {
+            const id = event.WindowFocusChanged.id;
+            if (id !== null && id !== undefined)
+                Main.panel?.menuManager?.activeMenu?.close();
+        } else if (event.OverviewOpenedOrClosed) {
+            if (event.OverviewOpenedOrClosed.is_open) {
+                Main.panel?.menuManager?.activeMenu?.close();
+                Niri.clear_keyboard_focus();
+            }
         }
     }
 
@@ -881,6 +911,17 @@ export default class NiriPanelExtension extends Extension {
             this._overview.toggle = this._originalOverviewToggle;
             this._overview = null;
             this._originalOverviewToggle = null;
+        }
+        if (this._originalUpdateHotCorners) {
+            Main.layoutManager._updateHotCorners =
+                this._originalUpdateHotCorners;
+            Main.layoutManager._updateHotCorners();
+            this._originalUpdateHotCorners = null;
+        }
+        if (this._originalCheckHoveredMenu) {
+            PopupMenu.PopupMenuManager.prototype._checkHoveredMenu =
+                this._originalCheckHoveredMenu;
+            this._originalCheckHoveredMenu = null;
         }
 
         if (this._activitiesScrollId) {

@@ -1228,13 +1228,27 @@ niri_wayland_set_input_full (NiriWayland  *self,
   }
 
   self->input_full = full;
-  zwlr_layer_surface_v1_set_keyboard_interactivity (
-    self->layer_surface,
-    full ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
-         : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
   apply_input_region (self);
 
   return TRUE;
+}
+
+void
+niri_wayland_set_keyboard_on_demand (NiriWayland *self,
+                                     gboolean     active)
+{
+  if (!self || !self->surface || !self->layer_surface)
+    return;
+
+  zwlr_layer_surface_v1_set_keyboard_interactivity (
+    self->layer_surface,
+    active ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
+           : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+  wl_surface_commit (self->surface);
+
+  if (wl_display_flush (self->display) < 0 && errno != EAGAIN)
+    g_warning ("niri-panel: failed to flush keyboard interactivity: %s",
+               g_strerror (errno));
 }
 
 void

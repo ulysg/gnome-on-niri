@@ -24,6 +24,10 @@ Presents the original GNOME Shell top bar as a Wayland layer-shell surface on
   `niri msg --json event-stream`; clicking Activities toggles the Niri overview
   via `niri msg action toggle-overview`, and scrolling on the Activities button
   switches Niri workspaces via `focus-workspace-up`/`focus-workspace-down`;
+  GNOME's hover hot corner is disabled so hovering the top-left corner does not
+  trigger the overview, hovering another panel button while a menu is open does
+  not switch menus, and an open panel menu closes when Niri focuses a window or
+  another layer surface takes keyboard focus;
 - shows GNOME notifications (banners over Niri apps and the notification list in
   the calendar popup) using GNOME Shell's original notification daemon;
 - shows GNOME's volume and brightness OSD when the host volume or backlight
