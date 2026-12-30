@@ -6,6 +6,16 @@ G_BEGIN_DECLS
 
 typedef struct _NiriWayland NiriWayland;
 
+typedef struct
+{
+  void (*motion) (gpointer user_data, guint32 time, gdouble x, gdouble y);
+  void (*button) (gpointer user_data, guint32 time,
+                  guint32 button, gboolean pressed);
+  void (*axis)   (gpointer user_data, guint32 time,
+                  gboolean horizontal, gdouble value);
+  void (*leave)  (gpointer user_data);
+} NiriWaylandPointerCallbacks;
+
 NiriWayland *niri_wayland_new (const gchar  *display_name,
                                GError      **error);
 
@@ -18,6 +28,24 @@ gboolean niri_wayland_present (NiriWayland        *self,
                                gint                frame_height,
                                gint                frame_stride,
                                GError            **error);
+
+void niri_wayland_set_pointer_callbacks (NiriWayland                        *self,
+                                         const NiriWaylandPointerCallbacks  *callbacks,
+                                         gpointer                            user_data);
+
+gboolean niri_wayland_is_buffer_busy (NiriWayland *self);
+
+gboolean niri_wayland_update_frame (NiriWayland        *self,
+                                    const guint8       *frame,
+                                    gint                frame_width,
+                                    gint                frame_height,
+                                    gint                frame_stride,
+                                    gboolean            full_frame,
+                                    GError            **error);
+
+gboolean niri_wayland_set_input_full (NiriWayland  *self,
+                                      gboolean      full,
+                                      GError      **error);
 
 void niri_wayland_free (NiriWayland *self);
 

@@ -3,15 +3,15 @@
 Presents the original GNOME Shell top bar as a Wayland layer-shell surface on
 [Niri](https://github.com/YaLTeR/niri).
 
-## Milestone 0 status
-
-Minimal proof of life:
+## Current status
 
 - runs GNOME Shell headless with a virtual monitor in a custom `niri-panel` mode;
 - hides the desktop background/startup visuals;
-- captures the top strip once as raw premultiplied BGRA (no PNG);
-- presents it on a transparent layer-shell surface with an empty input region
-  (click-through, no input forwarding yet);
+- captures raw premultiplied BGRA (no PNG) and updates frames live on stage paint;
+- presents a transparent layer-shell surface with pointer input forwarded into
+  headless GNOME Shell;
+- input region is panel-only normally and full-surface while a menu/modal grab is
+  active (so click-outside closes menus);
 - reserves the panel height with a separate transparent layer surface using
   `exclusive_zone` (top-anchored, no scaling/multi-output yet).
 
@@ -59,8 +59,9 @@ It runs `gnome-shell` headless in a private session bus by default
 
 ## Current limitations
 
-- Input is not forwarded; the surface is click-through.
-- Panel is captured once at startup (not live yet).
+- Pointer input works; keyboard input is not forwarded yet.
+- Live capture is throttled to ~30 Hz; modal/full-screen capture can be heavy
+  until damage-region optimization is added.
 - Assumes one top-anchored panel at scale 1 and a virtual monitor matching the
   host output size.
 - Exclusive-zone height is fixed to the initial panel height.

@@ -1,8 +1,9 @@
 # GNOME Shell Top Bar as a Layer-Shell Surface on Niri — Plan
 
-Status: **milestone 0 implemented in the parent repo** (submodules pinned to 51.2; native
-addon builds against the installed GNOME Shell/Mutter 51.2 in this container; raw capture
-verified, runtime layer-surface test still needs access to a Niri host socket).
+Status: **milestone 0 + exclusive zone + pointer/live-update milestone implemented**
+(submodules pinned to 51.2; native addon builds against installed GNOME Shell/Mutter 51.2;
+panel visible and exclusive on Niri host; pointer forwarding and live capture added,
+keyboard forwarding not yet implemented).
 
 Target: GNOME Shell **51.2**, used as a git submodule and kept **unmodified**, with our code
 outside it wherever possible. First deliverable is intentionally very small: show the panel

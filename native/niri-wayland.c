@@ -12,6 +12,17 @@
 
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 
+typedef struct
+{
+  struct wl_shm_pool *pool;
+  struct wl_buffer *buffer;
+  gint fd;
+  gpointer data;
+  gsize size;
+  gboolean busy;
+  gboolean full_content;
+} BufferSlot;
+
 struct _NiriWayland
 {
   struct wl_display *display;
@@ -22,12 +33,7 @@ struct _NiriWayland
 
   struct wl_surface *surface;
   struct zwlr_layer_surface_v1 *layer_surface;
-  struct wl_shm_pool *pool;
-  struct wl_buffer *buffer;
-
-  gint shm_fd;
-  gpointer shm_data;
-  gsize shm_size;
+  BufferSlot buffers[2];
 
   guint width;
   guint height;
@@ -54,7 +60,153 @@ struct _NiriWayland
   gint frame_height;
   gint frame_stride;
 
+  guint panel_height;
+  gboolean input_full;
+  gboolean last_full_content;
+
+  struct wl_seat *seat;
+  struct wl_pointer *pointer;
+  NiriWaylandPointerCallbacks pointer_callbacks;
+  gpointer pointer_user_data;
+  guint32 pointer_time;
+
   guint source_id;
+};
+
+static void
+pointer_enter (void               *data,
+               struct wl_pointer *pointer,
+               uint32_t            serial,
+               struct wl_surface *surface,
+               wl_fixed_t          surface_x,
+               wl_fixed_t          surface_y)
+{
+  NiriWayland *self = data;
+
+  (void) pointer;
+  (void) serial;
+  (void) surface;
+
+  if (self->pointer_callbacks.motion) {
+    self->pointer_callbacks.motion (self->pointer_user_data,
+                                    self->pointer_time,
+                                    wl_fixed_to_double (surface_x),
+                                    wl_fixed_to_double (surface_y));
+  }
+}
+
+static void
+pointer_leave (void               *data,
+               struct wl_pointer *pointer,
+               uint32_t            serial,
+               struct wl_surface *surface)
+{
+  NiriWayland *self = data;
+
+  (void) pointer;
+  (void) serial;
+  (void) surface;
+
+  if (self->pointer_callbacks.leave)
+    self->pointer_callbacks.leave (self->pointer_user_data);
+}
+
+static void
+pointer_motion (void               *data,
+                struct wl_pointer *pointer,
+                uint32_t            time,
+                wl_fixed_t          surface_x,
+                wl_fixed_t          surface_y)
+{
+  NiriWayland *self = data;
+
+  (void) pointer;
+  self->pointer_time = time;
+
+  if (self->pointer_callbacks.motion) {
+    self->pointer_callbacks.motion (self->pointer_user_data,
+                                    time,
+                                    wl_fixed_to_double (surface_x),
+                                    wl_fixed_to_double (surface_y));
+  }
+}
+
+static void
+pointer_button (void               *data,
+                struct wl_pointer *pointer,
+                uint32_t            serial,
+                uint32_t            time,
+                uint32_t            button,
+                uint32_t            state)
+{
+  NiriWayland *self = data;
+
+  (void) pointer;
+  (void) serial;
+  self->pointer_time = time;
+
+  if (self->pointer_callbacks.button) {
+    self->pointer_callbacks.button (self->pointer_user_data,
+                                    time,
+                                    button,
+                                    state == WL_POINTER_BUTTON_STATE_PRESSED);
+  }
+}
+
+static void
+pointer_axis (void               *data,
+              struct wl_pointer *pointer,
+              uint32_t            time,
+              uint32_t            axis,
+              wl_fixed_t          value)
+{
+  NiriWayland *self = data;
+
+  (void) pointer;
+  self->pointer_time = time;
+
+  if (self->pointer_callbacks.axis) {
+    self->pointer_callbacks.axis (self->pointer_user_data,
+                                  time,
+                                  axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL,
+                                  wl_fixed_to_double (value));
+  }
+}
+
+static const struct wl_pointer_listener pointer_listener = {
+  .enter = pointer_enter,
+  .leave = pointer_leave,
+  .motion = pointer_motion,
+  .button = pointer_button,
+  .axis = pointer_axis,
+};
+
+static void
+seat_capabilities (void           *data,
+                   struct wl_seat *seat,
+                   uint32_t        capabilities)
+{
+  NiriWayland *self = data;
+
+  if ((capabilities & WL_SEAT_CAPABILITY_POINTER) && !self->pointer) {
+    self->pointer = wl_seat_get_pointer (seat);
+    wl_pointer_add_listener (self->pointer, &pointer_listener, self);
+  }
+}
+
+static void
+seat_name (void           *data,
+           struct wl_seat *seat,
+           const char     *name)
+{
+  (void) data;
+  (void) seat;
+  (void) name;
+}
+
+static const struct wl_seat_listener seat_listener = {
+  .capabilities = seat_capabilities,
+  .name = seat_name,
 };
 
 static void
@@ -76,6 +228,10 @@ registry_global (void               *data,
     self->layer_shell =
       wl_registry_bind (registry, name, &zwlr_layer_shell_v1_interface,
                         MIN (version, 4));
+  } else if (g_strcmp0 (interface, wl_seat_interface.name) == 0 && !self->seat) {
+    self->seat = wl_registry_bind (registry, name, &wl_seat_interface,
+                                   MIN (version, 4));
+    wl_seat_add_listener (self->seat, &seat_listener, self);
   }
 }
 
@@ -123,13 +279,75 @@ static void
 buffer_release (void             *data,
                 struct wl_buffer *buffer)
 {
-  (void) data;
+  BufferSlot *slot = data;
+
   (void) buffer;
+  slot->busy = FALSE;
 }
 
 static const struct wl_buffer_listener buffer_listener = {
   .release = buffer_release,
 };
+
+static void
+reserve_buffer_release (void             *data,
+                        struct wl_buffer *buffer)
+{
+  (void) data;
+  (void) buffer;
+}
+
+static const struct wl_buffer_listener reserve_buffer_listener = {
+  .release = reserve_buffer_release,
+};
+
+static gboolean
+ensure_buffer_slot (NiriWayland *self,
+                    BufferSlot  *slot,
+                    GError     **error)
+{
+  guint width = self->width;
+  guint height = self->height;
+  gint stride = (gint) width * 4;
+  gsize size = (gsize) stride * height;
+  guint8 *mapped;
+
+  if (slot->buffer)
+    return TRUE;
+
+  slot->fd = memfd_create ("niri-panel-shm", MFD_CLOEXEC);
+  if (slot->fd < 0) {
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                 "memfd_create failed: %s", g_strerror (errno));
+    return FALSE;
+  }
+
+  if (ftruncate (slot->fd, size) < 0) {
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                 "ftruncate failed: %s", g_strerror (errno));
+    return FALSE;
+  }
+
+  mapped = mmap (NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                 slot->fd, 0);
+  if (mapped == MAP_FAILED) {
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                 "mmap failed: %s", g_strerror (errno));
+    return FALSE;
+  }
+
+  memset (mapped, 0, size);
+  slot->data = mapped;
+  slot->size = size;
+  slot->full_content = FALSE;
+
+  slot->pool = wl_shm_create_pool (self->shm, slot->fd, (gint32) size);
+  slot->buffer = wl_shm_pool_create_buffer (slot->pool, 0,
+                                            (gint32) width, (gint32) height,
+                                            stride, WL_SHM_FORMAT_ARGB8888);
+  wl_buffer_add_listener (slot->buffer, &buffer_listener, slot);
+  return TRUE;
+}
 
 static gboolean
 commit_frame (NiriWayland  *self,
@@ -137,8 +355,8 @@ commit_frame (NiriWayland  *self,
 {
   guint width = self->width;
   guint height = self->height;
-  gint stride;
-  guint size;
+  gint stride = (gint) width * 4;
+  BufferSlot *slot = &self->buffers[0];
   guint8 *mapped;
   gint copy_width;
   gint copy_height;
@@ -150,32 +368,10 @@ commit_frame (NiriWayland  *self,
   if (!self->surface || !self->configured || width == 0 || height == 0)
     return TRUE;
 
-  stride = (gint) width * 4;
-  size = (guint) stride * height;
-
-  self->shm_fd = memfd_create ("niri-panel-shm", MFD_CLOEXEC);
-  if (self->shm_fd < 0) {
-    g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                 "memfd_create failed: %s", g_strerror (errno));
+  if (!ensure_buffer_slot (self, slot, error))
     return FALSE;
-  }
 
-  if (ftruncate (self->shm_fd, size) < 0) {
-    g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                 "ftruncate failed: %s", g_strerror (errno));
-    return FALSE;
-  }
-
-  mapped = mmap (NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
-                 self->shm_fd, 0);
-  if (mapped == MAP_FAILED) {
-    g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                 "mmap failed: %s", g_strerror (errno));
-    return FALSE;
-  }
-
-  memset (mapped, 0, size);
-
+  mapped = slot->data;
   copy_width = MIN ((gint) width, self->frame_width);
   copy_height = MIN ((gint) height, self->frame_height);
   if (self->frame && copy_width > 0 && copy_height > 0) {
@@ -186,19 +382,14 @@ commit_frame (NiriWayland  *self,
     }
   }
 
-  self->shm_data = mapped;
-  self->shm_size = size;
+  slot->full_content = copy_height >= (gint) height;
+  self->last_full_content = slot->full_content;
 
-  self->pool = wl_shm_create_pool (self->shm, self->shm_fd, (gint32) size);
-  self->buffer = wl_shm_pool_create_buffer (self->pool, 0,
-                                            (gint32) width, (gint32) height,
-                                            stride, WL_SHM_FORMAT_ARGB8888);
-  wl_buffer_add_listener (self->buffer, &buffer_listener, self);
-
-  wl_surface_attach (self->surface, self->buffer, 0, 0);
+  wl_surface_attach (self->surface, slot->buffer, 0, 0);
   wl_surface_damage (self->surface, 0, 0, (gint32) width, (gint32) height);
   wl_surface_commit (self->surface);
   self->committed = TRUE;
+  slot->busy = TRUE;
 
   if (wl_display_flush (self->display) < 0 && errno != EAGAIN)
     g_warning ("niri-panel: failed to flush Wayland commit: %s",
@@ -262,7 +453,8 @@ commit_reserve_frame (NiriWayland  *self,
                                                      (gint32) height,
                                                      stride,
                                                      WL_SHM_FORMAT_ARGB8888);
-  wl_buffer_add_listener (self->reserve_buffer, &buffer_listener, self);
+  wl_buffer_add_listener (self->reserve_buffer, &reserve_buffer_listener,
+                          self);
 
   wl_surface_attach (self->reserve_surface, self->reserve_buffer, 0, 0);
   wl_surface_damage (self->reserve_surface, 0, 0,
@@ -400,7 +592,8 @@ niri_wayland_new (const gchar  *display_name,
   }
 
   self = g_new0 (NiriWayland, 1);
-  self->shm_fd = -1;
+  self->buffers[0].fd = -1;
+  self->buffers[1].fd = -1;
   self->reserve_shm_fd = -1;
 
   self->display = wl_display_connect (display_name);
@@ -479,6 +672,8 @@ niri_wayland_present (NiriWayland        *self,
 
   self->width = width;
   self->height = height;
+  self->panel_height = exclusive_height;
+  self->input_full = FALSE;
 
   self->surface = wl_compositor_create_surface (self->compositor);
   wl_surface_add_listener (self->surface, &surface_listener, self);
@@ -505,7 +700,9 @@ niri_wayland_present (NiriWayland        *self,
     ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
   zwlr_layer_surface_v1_set_size (self->layer_surface, width, height);
 
+  /* Start with the panel strip receiving input; the rest is click-through. */
   input_region = wl_compositor_create_region (self->compositor);
+  wl_region_add (input_region, 0, 0, (gint32) width, (gint32) exclusive_height);
   wl_surface_set_input_region (self->surface, input_region);
   wl_region_destroy (input_region);
 
@@ -575,6 +772,159 @@ niri_wayland_present (NiriWayland        *self,
 }
 
 void
+niri_wayland_set_pointer_callbacks (NiriWayland                       *self,
+                                    const NiriWaylandPointerCallbacks *callbacks,
+                                    gpointer                           user_data)
+{
+  g_return_if_fail (self != NULL);
+
+  if (callbacks)
+    self->pointer_callbacks = *callbacks;
+  else
+    self->pointer_callbacks = (NiriWaylandPointerCallbacks) { 0 };
+  self->pointer_user_data = user_data;
+}
+
+gboolean
+niri_wayland_is_buffer_busy (NiriWayland *self)
+{
+  if (!self)
+    return TRUE;
+  if (!self->configured || !self->committed)
+    return TRUE;
+  return self->buffers[0].busy && self->buffers[1].busy;
+}
+
+gboolean
+niri_wayland_update_frame (NiriWayland        *self,
+                           const guint8       *frame,
+                           gint                frame_width,
+                           gint                frame_height,
+                           gint                frame_stride,
+                           gboolean            full_frame,
+                           GError            **error)
+{
+  BufferSlot *slot = NULL;
+  gint stride;
+  gint copy_width;
+  gint copy_height;
+  gint y;
+  guint8 *mapped;
+  guint i;
+  gboolean damage_full;
+
+  g_return_val_if_fail (self != NULL, FALSE);
+  g_return_val_if_fail (error != NULL, FALSE);
+
+  if (!self->surface || !self->configured || !self->committed)
+    return TRUE;
+
+  for (i = 0; i < G_N_ELEMENTS (self->buffers); i++) {
+    if (!self->buffers[i].busy) {
+      slot = &self->buffers[i];
+      break;
+    }
+  }
+  if (!slot)
+    return TRUE;
+
+  if (!frame || frame_width <= 0 || frame_height <= 0 ||
+      frame_stride < frame_width * 4) {
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                 "Invalid frame update");
+    return FALSE;
+  }
+
+  if (!ensure_buffer_slot (self, slot, error))
+    return FALSE;
+
+  stride = (gint) self->width * 4;
+  copy_width = MIN ((gint) self->width, frame_width);
+  copy_height = MIN ((gint) self->height, frame_height);
+  mapped = slot->data;
+
+  if (!full_frame)
+    copy_height = MIN (copy_height, (gint) self->panel_height);
+
+  /* Damage the whole surface whenever content below the panel was or is
+   * potentially non-transparent (old/different SHM buffer). */
+  damage_full = full_frame || slot->full_content ||
+                self->last_full_content;
+
+  if (full_frame) {
+    if (copy_width < (gint) self->width ||
+        copy_height < (gint) self->height)
+      memset (mapped, 0, slot->size);
+    slot->full_content = TRUE;
+  } else if (slot->full_content) {
+    gint clear_start = MIN ((gint) self->panel_height,
+                            (gint) self->height);
+    memset (mapped + (gsize) clear_start * stride, 0,
+            (gsize) ((gint) self->height - clear_start) * stride);
+    slot->full_content = FALSE;
+  }
+
+  for (y = 0; y < copy_height; y++) {
+    memcpy (mapped + (gsize) y * stride,
+            frame + (gsize) y * frame_stride,
+            (gsize) copy_width * 4);
+  }
+
+  wl_surface_attach (self->surface, slot->buffer, 0, 0);
+  if (damage_full)
+    wl_surface_damage (self->surface, 0, 0,
+                       (gint32) self->width, (gint32) self->height);
+  else
+    wl_surface_damage (self->surface, 0, 0,
+                       (gint32) self->width, (gint32) copy_height);
+  wl_surface_commit (self->surface);
+  slot->busy = TRUE;
+  self->last_full_content = slot->full_content;
+
+  if (wl_display_flush (self->display) < 0 && errno != EAGAIN)
+    g_warning ("niri-panel: failed to flush frame update: %s",
+               g_strerror (errno));
+
+  return TRUE;
+}
+
+gboolean
+niri_wayland_set_input_full (NiriWayland  *self,
+                             gboolean      full,
+                             GError      **error)
+{
+  struct wl_region *region;
+
+  g_return_val_if_fail (self != NULL, FALSE);
+  g_return_val_if_fail (error != NULL, FALSE);
+
+  if (!self->surface || !self->compositor) {
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                 "Surface is not initialized");
+    return FALSE;
+  }
+
+  region = wl_compositor_create_region (self->compositor);
+  if (full) {
+    wl_region_add (region, 0, 0,
+                   (gint32) self->width, (gint32) self->height);
+  } else {
+    wl_region_add (region, 0, 0,
+                   (gint32) self->width, (gint32) self->panel_height);
+  }
+  wl_surface_set_input_region (self->surface, region);
+  wl_region_destroy (region);
+  wl_surface_commit (self->surface);
+  self->input_full = full;
+
+  if (wl_display_flush (self->display) < 0 && errno != EAGAIN)
+    g_warning ("niri-panel: failed to flush input region: %s",
+               g_strerror (errno));
+
+  return TRUE;
+}
+
+void
 niri_wayland_free (NiriWayland *self)
 {
   if (!self)
@@ -585,10 +935,16 @@ niri_wayland_free (NiriWayland *self)
     self->source_id = 0;
   }
 
-  if (self->buffer)
-    wl_buffer_destroy (self->buffer);
-  if (self->pool)
-    wl_shm_pool_destroy (self->pool);
+  for (guint i = 0; i < G_N_ELEMENTS (self->buffers); i++) {
+    if (self->buffers[i].buffer)
+      wl_buffer_destroy (self->buffers[i].buffer);
+    if (self->buffers[i].pool)
+      wl_shm_pool_destroy (self->buffers[i].pool);
+    if (self->buffers[i].data)
+      munmap (self->buffers[i].data, self->buffers[i].size);
+    if (self->buffers[i].fd >= 0)
+      close (self->buffers[i].fd);
+  }
   if (self->reserve_buffer)
     wl_buffer_destroy (self->reserve_buffer);
   if (self->reserve_pool)
@@ -601,6 +957,19 @@ niri_wayland_free (NiriWayland *self)
     zwlr_layer_surface_v1_destroy (self->layer_surface);
   if (self->surface)
     wl_surface_destroy (self->surface);
+
+  if (self->pointer) {
+    if (wl_pointer_get_version (self->pointer) >= WL_POINTER_RELEASE_SINCE_VERSION)
+      wl_pointer_release (self->pointer);
+    else
+      wl_pointer_destroy (self->pointer);
+  }
+  if (self->seat) {
+    if (wl_seat_get_version (self->seat) >= WL_SEAT_RELEASE_SINCE_VERSION)
+      wl_seat_release (self->seat);
+    else
+      wl_seat_destroy (self->seat);
+  }
 
   if (self->layer_shell)
     zwlr_layer_shell_v1_destroy (self->layer_shell);
@@ -615,11 +984,6 @@ niri_wayland_free (NiriWayland *self)
     wl_display_flush (self->display);
     wl_display_disconnect (self->display);
   }
-
-  if (self->shm_data && self->shm_data != MAP_FAILED)
-    munmap (self->shm_data, self->shm_size);
-  if (self->shm_fd >= 0)
-    close (self->shm_fd);
 
   if (self->reserve_shm_data && self->reserve_shm_data != MAP_FAILED)
     munmap (self->reserve_shm_data, self->reserve_shm_size);
