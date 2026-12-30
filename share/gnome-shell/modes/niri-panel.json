@@ -1,0 +1,23 @@
+{
+  "hasOverview": false,
+  "hasWindows": false,
+  "hasWorkspaces": false,
+  "hasNotifications": false,
+  "hasWmMenus": false,
+  "hasRunDialog": false,
+  "allowScreencast": false,
+  "allowSettings": false,
+  "showCalendarEvents": true,
+  "showWelcomeDialog": false,
+  "isLocked": false,
+  "components": [],
+  "enabledExtensions": ["niri-panel@local"],
+  "stylesheetName": "gnome-shell.css",
+  "colorScheme": "prefer-dark",
+  "panel": {
+    "left": [],
+    "center": ["dateMenu"],
+    "right": ["quickSettings"]
+  },
+  "panelStyle": null
+}

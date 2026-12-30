@@ -1,0 +1,6 @@
+[submodule "gnome-shell"]
+	path = gnome-shell
+	url = https://gitlab.gnome.org/GNOME/gnome-shell.git
+[submodule "mutter"]
+	path = mutter
+	url = https://gitlab.gnome.org/GNOME/mutter.git

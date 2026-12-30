@@ -1,0 +1,7 @@
+{
+  "uuid": "niri-panel@local",
+  "name": "Niri Panel Presenter",
+  "description": "Presents the GNOME Shell top bar as a Niri layer-shell surface.",
+  "shell-version": ["51"],
+  "session-modes": ["user", "niri-panel"]
+}

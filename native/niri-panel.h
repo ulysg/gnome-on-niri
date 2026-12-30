@@ -1,0 +1,21 @@
+#pragma once
+
+#include <glib-object.h>
+
+G_BEGIN_DECLS
+
+gboolean niri_start (GObject  *stage,
+                     GObject  *panel,
+                     GError  **error);
+
+void niri_stop (void);
+
+GBytes *niri_capture_stage (GObject  *stage,
+                            gint      x,
+                            gint      y,
+                            gint      width,
+                            gint      height,
+                            gfloat    scale,
+                            GError  **error);
+
+G_END_DECLS

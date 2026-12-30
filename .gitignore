@@ -1,0 +1,6 @@
+/build/
+*.o
+*.so
+*.typelib
+*.gir
+__pycache__/

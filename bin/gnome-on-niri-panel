@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PREFIX="$ROOT/build/prefix"
+NATIVE_BUILD="$ROOT/build/native"
+DATA_DIR="$ROOT/build/data"
+
+if [[ -x "$PREFIX/bin/gnome-shell" ]]; then
+    GNOME_SHELL="$PREFIX/bin/gnome-shell"
+    export LD_LIBRARY_PATH="$PREFIX/lib:$PREFIX/lib/mutter-51:$PREFIX/lib/gnome-shell:$NATIVE_BUILD:${LD_LIBRARY_PATH:-}"
+    export GI_TYPELIB_PATH="$PREFIX/lib:$PREFIX/lib/mutter-51:$PREFIX/lib/gnome-shell:$NATIVE_BUILD:${GI_TYPELIB_PATH:-}"
+else
+    GNOME_SHELL="${GNOME_SHELL:-/usr/bin/gnome-shell}"
+    export LD_LIBRARY_PATH="$NATIVE_BUILD:${LD_LIBRARY_PATH:-}"
+    export GI_TYPELIB_PATH="$NATIVE_BUILD:/usr/lib64/mutter-51:/usr/lib64/gnome-shell:${GI_TYPELIB_PATH:-}"
+fi
+
+if [[ ! -x "$GNOME_SHELL" ]]; then
+    echo "gnome-shell not found at $GNOME_SHELL" >&2
+    exit 1
+fi
+
+if [[ ! -f "$NATIVE_BUILD/libniri-panel.so" || ! -f "$NATIVE_BUILD/Niri-1.0.typelib" ]]; then
+    echo "Native addon not built; run scripts/build.sh first" >&2
+    exit 1
+fi
+
+export XDG_DATA_DIRS="$DATA_DIR:$PREFIX/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+HOST_WAYLAND_DISPLAY="${NIRI_PANEL_WAYLAND_DISPLAY:-${WAYLAND_DISPLAY:-wayland-1}}"
+export NIRI_PANEL_WAYLAND_DISPLAY="$HOST_WAYLAND_DISPLAY"
+
+HOST_WAYLAND_PATH="$HOST_WAYLAND_DISPLAY"
+if [[ "$HOST_WAYLAND_PATH" != /* ]]; then
+    HOST_WAYLAND_PATH="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$HOST_WAYLAND_PATH"
+fi
+if [[ ! -S "$HOST_WAYLAND_PATH" ]]; then
+    echo "gnome-on-niri: host Wayland socket not found: $HOST_WAYLAND_PATH" >&2
+    echo "gnome-on-niri: run the launcher on the Niri host (not inside an isolated container)," >&2
+    echo "               or bind-mount /run/user/$(id -u) and /dev/dri into the container." >&2
+    exit 1
+fi
+
+WIDTH="${NIRI_PANEL_WIDTH:-1920}"
+HEIGHT="${NIRI_PANEL_HEIGHT:-1080}"
+INNER_DISPLAY="${NIRI_PANEL_INNER_DISPLAY:-gnome-panel-inner}"
+
+SHELL_ARGS=(
+    --headless
+    --no-x11
+    --wayland
+    --wayland-display="$INNER_DISPLAY"
+    --virtual-monitor "${WIDTH}x${HEIGHT}@60"
+    --mode=niri-panel
+)
+
+if [[ "${NIRI_PANEL_SHARED_BUS:-0}" != "1" ]] && command -v dbus-run-session >/dev/null 2>&1; then
+    exec dbus-run-session -- "$GNOME_SHELL" "${SHELL_ARGS[@]}"
+else
+    exec "$GNOME_SHELL" "${SHELL_ARGS[@]}"
+fi
