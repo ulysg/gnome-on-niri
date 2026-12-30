@@ -59,6 +59,12 @@ gboolean niri_wayland_set_input_full (NiriWayland  *self,
                                       gboolean      full,
                                       GError      **error);
 
+void niri_wayland_set_input_rect (NiriWayland *self,
+                                  gint         x,
+                                  gint         y,
+                                  gint         width,
+                                  gint         height);
+
 void niri_wayland_free (NiriWayland *self);
 
 G_END_DECLS

@@ -70,6 +70,10 @@ struct _NiriWayland
 
   guint panel_height;
   gboolean input_full;
+  gint input_rect_x;
+  gint input_rect_y;
+  gint input_rect_width;
+  gint input_rect_height;
 
   struct wl_seat *seat;
   struct wl_pointer *pointer;
@@ -1178,13 +1182,42 @@ niri_wayland_update_frame (NiriWayland  *self,
   return TRUE;
 }
 
+static void
+apply_input_region (NiriWayland *self)
+{
+  struct wl_region *region;
+
+  if (!self->surface || !self->compositor)
+    return;
+
+  region = wl_compositor_create_region (self->compositor);
+  if (self->input_full) {
+    wl_region_add (region, 0, 0,
+                   (gint32) self->width, (gint32) self->height);
+  } else {
+    wl_region_add (region, 0, 0,
+                   (gint32) self->width, (gint32) self->panel_height);
+    if (self->input_rect_width > 0 && self->input_rect_height > 0) {
+      wl_region_add (region,
+                     self->input_rect_x, self->input_rect_y,
+                     self->input_rect_width, self->input_rect_height);
+    }
+  }
+
+  wl_surface_set_input_region (self->surface, region);
+  wl_region_destroy (region);
+  wl_surface_commit (self->surface);
+
+  if (wl_display_flush (self->display) < 0 && errno != EAGAIN)
+    g_warning ("niri-panel: failed to flush input region: %s",
+               g_strerror (errno));
+}
+
 gboolean
 niri_wayland_set_input_full (NiriWayland  *self,
                              gboolean      full,
                              GError      **error)
 {
-  struct wl_region *region;
-
   g_return_val_if_fail (self != NULL, FALSE);
   g_return_val_if_fail (error != NULL, FALSE);
 
@@ -1194,28 +1227,48 @@ niri_wayland_set_input_full (NiriWayland  *self,
     return FALSE;
   }
 
-  region = wl_compositor_create_region (self->compositor);
-  if (full) {
-    wl_region_add (region, 0, 0,
-                   (gint32) self->width, (gint32) self->height);
-  } else {
-    wl_region_add (region, 0, 0,
-                   (gint32) self->width, (gint32) self->panel_height);
-  }
-  wl_surface_set_input_region (self->surface, region);
-  wl_region_destroy (region);
+  self->input_full = full;
   zwlr_layer_surface_v1_set_keyboard_interactivity (
     self->layer_surface,
     full ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
          : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
-  wl_surface_commit (self->surface);
-  self->input_full = full;
-
-  if (wl_display_flush (self->display) < 0 && errno != EAGAIN)
-    g_warning ("niri-panel: failed to flush input region: %s",
-               g_strerror (errno));
+  apply_input_region (self);
 
   return TRUE;
+}
+
+void
+niri_wayland_set_input_rect (NiriWayland *self,
+                             gint         x,
+                             gint         y,
+                             gint         width,
+                             gint         height)
+{
+  if (!self)
+    return;
+
+  if (width < 0)
+    width = 0;
+  if (height < 0)
+    height = 0;
+  x = CLAMP (x, 0, (gint) self->width);
+  y = CLAMP (y, 0, (gint) self->height);
+  width = MIN (width, (gint) self->width - x);
+  height = MIN (height, (gint) self->height - y);
+
+  if (self->input_rect_x == x &&
+      self->input_rect_y == y &&
+      self->input_rect_width == width &&
+      self->input_rect_height == height)
+    return;
+
+  self->input_rect_x = x;
+  self->input_rect_y = y;
+  self->input_rect_width = width;
+  self->input_rect_height = height;
+
+  if (!self->input_full)
+    apply_input_region (self);
 }
 
 void

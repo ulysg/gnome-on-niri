@@ -195,6 +195,7 @@ if command -v xdg-dbus-proxy >/dev/null 2>&1; then
         --talk=org.gnome.Settings \
         --talk=org.gnome.SessionManager \
         --talk=org.gnome.Shell.CalendarServer \
+        --talk=org.gnome.Shell.Notifications \
         --talk=org.gnome.SettingsDaemon.* \
         --talk=org.gnome.Weather \
         --talk=org.gnome.clocks \
@@ -206,6 +207,7 @@ if command -v xdg-dbus-proxy >/dev/null 2>&1; then
         --own=org.gnome.Shell.Screenshot \
         --own=org.gnome.Shell.ScreenShield \
         --own=org.gnome.Shell.Wacom.PadOsd \
+        --own=org.gtk.Notifications \
         >/dev/null 2>&1 &
     PROXY_PID=$!
     for _ in {1..50}; do

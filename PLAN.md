@@ -8,7 +8,8 @@ keyboard input forwarded; Activities workspace dots synced with Niri IPC; live c
 uses Clutter redraw clips instead of full-stage captures; launcher auto-detects focused
 Niri output logical size/scale and renders at an integer scale factor with Wayland
 buffer scale; host session-bus integration via filtered xdg-dbus-proxy enables
-calendar/weather/clocks/dconf and Settings launches).
+calendar/weather/clocks/dconf and Settings launches; GNOME notifications enabled
+with clickable banner input regions).
 
 Target: GNOME Shell **51.2**, used as a git submodule and kept **unmodified**, with our code
 outside it wherever possible. First deliverable is intentionally very small: show the panel

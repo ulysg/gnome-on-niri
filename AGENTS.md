@@ -42,6 +42,14 @@ Key architecture:
 - The extension optionally provides an `org.gnome.SessionManager` shim backed by
   `systemctl`/`loginctl` for Quick Settings power actions, and overrides the lock
   action to run `NIRI_PANEL_LOCK_COMMAND`/a detected locker/`loginctl lock-session`.
+- GNOME notifications are enabled via GNOME Shell's own notification helper
+  (`org.gnome.Shell.Notifications` → `org.freedesktop.Notifications`), with the
+  extension forwarding the visible banner rectangle to the native input region.
+- The extension shows GNOME's volume OSD by watching the default Gvc stream and
+  brightness OSD by polling `/sys/class/backlight/*/brightness`. The Activities
+  button/overview toggle is redirected to `niri msg action toggle-overview`, and
+  scrolling on the Activities button is redirected to
+  `focus-workspace-up`/`focus-workspace-down`.
 
 ## Rules for coding agents
 

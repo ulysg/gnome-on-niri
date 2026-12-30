@@ -123,16 +123,28 @@ pointer_axis_cb (gpointer user_data,
 }
 
 static void
+park_pointer (ClutterVirtualInputDevice *pointer,
+              gint                      stage_width,
+              gint                      stage_height)
+{
+  if (!pointer)
+    return;
+
+  /* Move the pointer to an inert corner inside the stage. Mutter clamps
+   * out-of-stage coordinates to (0,0), which is over the Activities button. */
+  clutter_virtual_input_device_notify_absolute_motion (
+    pointer,
+    0,
+    MAX (0.0, (gdouble) stage_width - 1.0),
+    MAX (0.0, (gdouble) stage_height - 1.0));
+}
+
+static void
 pointer_leave_cb (gpointer user_data)
 {
   Presenter *p = user_data;
 
-  if (!p->pointer)
-    return;
-
-  /* Move the virtual pointer off-stage to clear hover state. */
-  clutter_virtual_input_device_notify_absolute_motion (p->pointer,
-                                                       0, -1.0, -1.0);
+  park_pointer (p->pointer, p->stage_width, p->stage_height);
   p->dirty = TRUE;
 }
 
@@ -526,6 +538,9 @@ niri_start (GObject  *stage,
     return FALSE;
   }
 
+  /* Headless Mutter skips initial pointer positioning, leaving it at (0,0). */
+  park_pointer (pointer, stage_width, stage_height);
+
   frame = niri_capture_stage (stage, 0, 0,
                               stage_width, capture_height,
                               (gfloat) render_scale, error);
@@ -652,4 +667,16 @@ niri_stop (void)
   niri_wayland_free (p->wayland);
   g_free (p->master);
   g_free (p);
+}
+
+void
+niri_set_input_rect (gint x,
+                     gint y,
+                     gint width,
+                     gint height)
+{
+  if (!presenter)
+    return;
+
+  niri_wayland_set_input_rect (presenter->wayland, x, y, width, height);
 }

@@ -10,6 +10,11 @@ gboolean niri_start (GObject  *stage,
 
 void niri_stop (void);
 
+void niri_set_input_rect (gint x,
+                          gint y,
+                          gint width,
+                          gint height);
+
 GBytes *niri_capture_stage (GObject  *stage,
                             gint      x,
                             gint      y,

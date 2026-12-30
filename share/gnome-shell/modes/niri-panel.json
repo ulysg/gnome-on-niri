@@ -2,7 +2,7 @@
   "hasOverview": false,
   "hasWindows": false,
   "hasWorkspaces": false,
-  "hasNotifications": false,
+  "hasNotifications": true,
   "hasWmMenus": false,
   "hasRunDialog": false,
   "allowScreencast": false,

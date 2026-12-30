@@ -21,7 +21,13 @@ Presents the original GNOME Shell top bar as a Wayland layer-shell surface on
   (HiDPI and fractional host scales are supported by rendering at `ceil(scale)`
   and using `wl_surface` buffer scale);
 - shows GNOME's Activities workspace dots synced to Niri workspaces via
-  `niri msg --json event-stream`.
+  `niri msg --json event-stream`; clicking Activities toggles the Niri overview
+  via `niri msg action toggle-overview`, and scrolling on the Activities button
+  switches Niri workspaces via `focus-workspace-up`/`focus-workspace-down`;
+- shows GNOME notifications (banners over Niri apps and the notification list in
+  the calendar popup) using GNOME Shell's original notification daemon;
+- shows GNOME's volume and brightness OSD when the host volume or backlight
+  changes (e.g. from Niri media/brightness key bindings).
 
 `gnome-shell/` and `mutter/` are pristine submodules pinned to tag **51.2**.
 All our code lives in the parent repository.

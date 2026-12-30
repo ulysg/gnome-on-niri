@@ -158,8 +158,37 @@ export default class NiriPanelExtension extends Extension {
         this._hostBus = null;
         this._sessionManagerExport = null;
         this._systemActions = null;
+        this._messageTray = null;
+        this._bannerBin = null;
+        this._bannerActor = null;
+        this._bannerSignalIds = [];
+        this._bannerActorSignalIds = [];
+        this._bannerRectKey = null;
+        this._volumeOutput = null;
+        this._volumeControl = null;
+        this._volumeControlSignalIds = [];
+        this._volumeStream = null;
+        this._volumeStreamSignalIds = [];
+        this._volumeLast = null;
+        this._volumeReady = false;
+        this._volumeReadyId = 0;
+        this._volumeRetryId = 0;
+        this._volumeRetryCount = 0;
+        this._backlights = [];
+        this._brightnessTimerId = 0;
+        this._overview = null;
+        this._originalOverviewToggle = null;
+        this._activitiesScrollId = 0;
+        this._workspaceScrollLocked = false;
+        this._workspaceScrollCooldownId = 0;
+        this._workspaceScrollAccum = 0;
         this._setupSessionManager();
         this._setupSystemActions();
+        this._setupNotificationInput();
+        this._setupVolumeOSD();
+        this._setupBrightnessOSD();
+        this._setupOverview();
+        this._setupWorkspaceScroll();
         this._started = false;
         this._hidden = [];
         this._startupId = 0;
@@ -261,6 +290,319 @@ export default class NiriPanelExtension extends Extension {
         };
         actions._updateLockScreen();
         actions.forceUpdate();
+    }
+
+    _setupOverview() {
+        this._overview = Main.overview;
+        this._originalOverviewToggle = Main.overview.toggle;
+        Main.overview.toggle = () => {
+            const niriBin = GLib.getenv('NIRI_PANEL_NIRI_BIN') || 'niri';
+            spawnHostCommand([niriBin, 'msg', 'action', 'toggle-overview']);
+        };
+    }
+
+    _setupWorkspaceScroll() {
+        const activities = Main.panel.statusArea.activities;
+        if (!activities)
+            return;
+        this._activitiesScrollId = activities.connect('scroll-event',
+            (_actor, event) => this._handleWorkspaceScroll(event));
+    }
+
+    _handleWorkspaceScroll(event) {
+        if (event.type() !== Clutter.EventType.SCROLL)
+            return Clutter.EVENT_PROPAGATE;
+
+        const direction = event.get_scroll_direction();
+        let action = null;
+        if (direction === Clutter.ScrollDirection.UP ||
+            direction === Clutter.ScrollDirection.LEFT) {
+            action = 'focus-workspace-up';
+        } else if (direction === Clutter.ScrollDirection.DOWN ||
+                   direction === Clutter.ScrollDirection.RIGHT) {
+            action = 'focus-workspace-down';
+        } else if (direction === Clutter.ScrollDirection.SMOOTH) {
+            const [dx, dy] = event.get_scroll_delta();
+            const delta = Math.abs(dy) >= Math.abs(dx) ? dy : dx;
+            this._workspaceScrollAccum += delta;
+            if (Math.abs(this._workspaceScrollAccum) < 10)
+                return Clutter.EVENT_STOP;
+            action = this._workspaceScrollAccum > 0
+                ? 'focus-workspace-down'
+                : 'focus-workspace-up';
+            this._workspaceScrollAccum = 0;
+        } else {
+            return Clutter.EVENT_PROPAGATE;
+        }
+
+        if (this._workspaceScrollLocked)
+            return Clutter.EVENT_STOP;
+
+        this._workspaceScrollLocked = true;
+        this._workspaceScrollCooldownId = GLib.timeout_add_once(
+            GLib.PRIORITY_DEFAULT, 150, () => {
+                this._workspaceScrollLocked = false;
+                this._workspaceScrollCooldownId = 0;
+            });
+
+        const niriBin = GLib.getenv('NIRI_PANEL_NIRI_BIN') || 'niri';
+        spawnHostCommand([niriBin, 'msg', 'action', action]);
+        return Clutter.EVENT_STOP;
+    }
+
+    _setupVolumeOSD() {
+        if (this._volumeControl)
+            return true;
+
+        const indicator = Main.panel?.statusArea?.quickSettings?._volumeOutput;
+        const control = indicator?._control;
+        if (!control) {
+            if (this._volumeRetryCount++ < 50 && !this._volumeRetryId) {
+                this._volumeRetryId = GLib.timeout_add(
+                    GLib.PRIORITY_DEFAULT, 100, () => {
+                        this._volumeRetryId = 0;
+                        this._setupVolumeOSD();
+                        return GLib.SOURCE_REMOVE;
+                    });
+            }
+            return false;
+        }
+
+        this._volumeOutput = indicator;
+        this._volumeControl = control;
+
+        const sync = () => this._syncVolumeStream();
+        this._volumeControlSignalIds.push(
+            [control, control.connect('default-sink-changed', sync)],
+            [control, control.connect('state-changed', sync)]);
+
+        this._syncVolumeStream();
+
+        this._volumeReady = false;
+        this._volumeReadyId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT, 750, () => {
+                this._volumeReady = true;
+                this._volumeReadyId = 0;
+                return GLib.SOURCE_REMOVE;
+            });
+        return true;
+    }
+
+    _clearVolumeStream() {
+        for (const [obj, id] of this._volumeStreamSignalIds) {
+            try {
+                obj.disconnect(id);
+            } catch {
+                // Stream may already be disposed.
+            }
+        }
+        this._volumeStreamSignalIds = [];
+        this._volumeStream = null;
+        this._volumeLast = null;
+    }
+
+    _syncVolumeStream() {
+        const stream = this._volumeControl?.get_default_sink() ?? null;
+        if (stream === this._volumeStream)
+            return;
+
+        this._clearVolumeStream();
+        if (!stream)
+            return;
+
+        this._volumeStream = stream;
+        this._volumeLast = {
+            volume: stream.volume,
+            muted: stream.is_muted,
+        };
+        const onChanged = () => this._onVolumeStreamChanged();
+        this._volumeStreamSignalIds.push(
+            [stream, stream.connect('notify::volume', onChanged)],
+            [stream, stream.connect('notify::is-muted', onChanged)]);
+    }
+
+    _onVolumeStreamChanged() {
+        const stream = this._volumeStream;
+        if (!stream)
+            return;
+
+        const volume = stream.volume;
+        const muted = stream.is_muted;
+        if (this._volumeLast &&
+            this._volumeLast.volume === volume &&
+            this._volumeLast.muted === muted)
+            return;
+
+        this._volumeLast = {volume, muted};
+        if (!this._volumeReady ||
+            this._volumeOutput?._output?._inDrag ||
+            !this._volumeOutput?._output?.stream)
+            return;
+
+        this._volumeOutput._output.showOSD();
+    }
+
+    _readSysfsNumber(path) {
+        try {
+            const [, contents] = GLib.file_get_contents(path);
+            const value = parseInt(new TextDecoder().decode(contents).trim(), 10);
+            return Number.isNaN(value) ? null : value;
+        } catch {
+            return null;
+        }
+    }
+
+    _setupBrightnessOSD() {
+        this._backlights = [];
+
+        try {
+            const dir = Gio.File.new_for_path('/sys/class/backlight');
+            const enumerator = dir.enumerate_children(
+                'standard::name', Gio.FileQueryInfoFlags.NONE, null);
+            let info;
+            while ((info = enumerator.next_file(null)) !== null) {
+                const base = `/sys/class/backlight/${info.get_name()}`;
+                const max = this._readSysfsNumber(`${base}/max_brightness`);
+                const current = this._readSysfsNumber(`${base}/brightness`);
+                if (max > 0 && current !== null) {
+                    this._backlights.push({
+                        path: `${base}/brightness`,
+                        max,
+                        last: current,
+                    });
+                }
+            }
+            enumerator.close(null);
+        } catch {
+            return;
+        }
+
+        if (this._backlights.length === 0)
+            return;
+
+        this._brightnessTimerId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT, 250, () => {
+                let level = null;
+                for (const backlight of this._backlights) {
+                    const current = this._readSysfsNumber(backlight.path);
+                    if (current === null || current === backlight.last)
+                        continue;
+                    backlight.last = current;
+                    level = Math.clamp(current / backlight.max, 0, 1);
+                }
+
+                if (level !== null) {
+                    Main.osdWindowManager.showAll(
+                        Gio.Icon.new_for_string('display-brightness-symbolic'),
+                        null, level, 1.0);
+                }
+                return GLib.SOURCE_CONTINUE;
+            });
+    }
+
+    _setupNotificationInput() {
+        const tray = Main.messageTray;
+        if (!tray || !tray._bannerBin)
+            return;
+
+        this._messageTray = tray;
+        this._bannerBin = tray._bannerBin;
+
+        const update = () => this._updateNotificationInput();
+        const signals = [
+            [tray, 'notify::visible'],
+            [this._bannerBin, 'notify::allocation'],
+            [this._bannerBin, 'notify::position'],
+            [this._bannerBin, 'notify::size'],
+            [this._bannerBin, 'notify::mapped'],
+            [this._bannerBin, 'notify::visible'],
+            [this._bannerBin, 'notify::opacity'],
+            [this._bannerBin, 'notify::scale-x'],
+            [this._bannerBin, 'notify::scale-y'],
+        ];
+        for (const [obj, signal] of signals)
+            this._bannerSignalIds.push([obj, obj.connect(signal, update)]);
+
+        this._updateNotificationInput();
+    }
+
+    _disconnectBannerActor() {
+        for (const [obj, id] of this._bannerActorSignalIds) {
+            try {
+                obj.disconnect(id);
+            } catch {
+                // Banner actor may already be destroyed.
+            }
+        }
+        this._bannerActorSignalIds = [];
+        this._bannerActor = null;
+    }
+
+    _setNotificationInputRect(rect) {
+        const key = rect ? rect.join(',') : '0,0,0,0';
+        if (this._bannerRectKey === key)
+            return;
+
+        this._bannerRectKey = key;
+        if (rect)
+            Niri.set_input_rect(rect[0], rect[1], rect[2], rect[3]);
+        else
+            Niri.set_input_rect(0, 0, 0, 0);
+    }
+
+    _updateNotificationInput() {
+        const tray = this._messageTray;
+        const bin = this._bannerBin;
+        if (!tray || !bin)
+            return;
+
+        const banner = tray._banner ?? null;
+        if (banner !== this._bannerActor) {
+            this._disconnectBannerActor();
+            if (banner) {
+                this._bannerActor = banner;
+                const update = () => this._updateNotificationInput();
+                const signals = [
+                    'notify::allocation',
+                    'notify::position',
+                    'notify::size',
+                    'notify::mapped',
+                    'notify::visible',
+                    'notify::scale-x',
+                    'notify::scale-y',
+                ];
+                for (const signal of signals) {
+                    this._bannerActorSignalIds.push(
+                        [banner, banner.connect(signal, update)]);
+                }
+                this._bannerActorSignalIds.push([banner, banner.connect('destroy', () => {
+                    if (this._bannerActor === banner) {
+                        this._bannerActor = null;
+                        this._bannerActorSignalIds = [];
+                        this._setNotificationInputRect(null);
+                    }
+                })]);
+            }
+        }
+
+        if (!banner || !tray.visible || !banner.mapped || bin.opacity <= 0) {
+            this._setNotificationInputRect(null);
+            return;
+        }
+
+        const [x, y] = banner.get_transformed_position();
+        const [width, height] = banner.get_transformed_size();
+        if (!Number.isFinite(x) || !Number.isFinite(y) ||
+            !Number.isFinite(width) || !Number.isFinite(height) ||
+            width <= 0 || height <= 0) {
+            this._setNotificationInputRect(null);
+            return;
+        }
+
+        this._setNotificationInputRect([
+            Math.round(x), Math.round(y),
+            Math.ceil(width), Math.ceil(height),
+        ]);
     }
 
     _hideShellBackground() {
@@ -379,18 +721,20 @@ export default class NiriPanelExtension extends Extension {
         const adjustment = indicator._workspacesAdjustment;
         if (adjustment.upper !== count)
             adjustment.upper = count;
-        if (adjustment.value === activeIndex)
-            return;
 
         if (!this._workspaceStateInitialized) {
             adjustment.value = activeIndex;
             this._workspaceStateInitialized = true;
-        } else {
-            adjustment.ease(activeIndex, {
-                duration: 250,
-                mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
-            });
+            return;
         }
+
+        if (adjustment.value === activeIndex)
+            return;
+
+        adjustment.ease(activeIndex, {
+            duration: 250,
+            mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+        });
     }
 
     _applyNiriWorkspaces() {
@@ -494,6 +838,62 @@ export default class NiriPanelExtension extends Extension {
             }
             this._hostBus = null;
         }
+
+        for (const [obj, id] of this._bannerSignalIds) {
+            try {
+                obj.disconnect(id);
+            } catch {
+                // Actor may already be destroyed.
+            }
+        }
+        this._bannerSignalIds = [];
+        this._disconnectBannerActor();
+        this._messageTray = null;
+        this._bannerBin = null;
+        this._setNotificationInputRect(null);
+
+        if (this._volumeRetryId) {
+            GLib.source_remove(this._volumeRetryId);
+            this._volumeRetryId = 0;
+        }
+        if (this._volumeReadyId) {
+            GLib.source_remove(this._volumeReadyId);
+            this._volumeReadyId = 0;
+        }
+        this._clearVolumeStream();
+        for (const [obj, id] of this._volumeControlSignalIds) {
+            try {
+                obj.disconnect(id);
+            } catch {
+                // Volume control may already be disposed.
+            }
+        }
+        this._volumeControlSignalIds = [];
+        this._volumeControl = null;
+        this._volumeOutput = null;
+        if (this._brightnessTimerId) {
+            GLib.source_remove(this._brightnessTimerId);
+            this._brightnessTimerId = 0;
+        }
+        this._backlights = [];
+
+        if (this._overview && this._originalOverviewToggle) {
+            this._overview.toggle = this._originalOverviewToggle;
+            this._overview = null;
+            this._originalOverviewToggle = null;
+        }
+
+        if (this._activitiesScrollId) {
+            Main.panel.statusArea.activities?.disconnect(
+                this._activitiesScrollId);
+            this._activitiesScrollId = 0;
+        }
+        if (this._workspaceScrollCooldownId) {
+            GLib.source_remove(this._workspaceScrollCooldownId);
+            this._workspaceScrollCooldownId = 0;
+        }
+        this._workspaceScrollLocked = false;
+        this._workspaceScrollAccum = 0;
 
         Niri.stop();
 
