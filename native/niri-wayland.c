@@ -9,6 +9,7 @@
 #include <gio/gio.h>
 #include <glib-unix.h>
 #include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
 
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 
@@ -69,6 +70,13 @@ struct _NiriWayland
   NiriWaylandPointerCallbacks pointer_callbacks;
   gpointer pointer_user_data;
   guint32 pointer_time;
+
+  struct wl_keyboard *keyboard;
+  struct xkb_context *xkb_context;
+  struct xkb_keymap *xkb_keymap;
+  struct xkb_state *xkb_state;
+  NiriWaylandKeyboardCallbacks keyboard_callbacks;
+  gpointer keyboard_user_data;
 
   guint source_id;
 };
@@ -182,6 +190,164 @@ static const struct wl_pointer_listener pointer_listener = {
 };
 
 static void
+keyboard_keymap (void               *data,
+                 struct wl_keyboard *keyboard,
+                 uint32_t            format,
+                 int32_t             fd,
+                 uint32_t            size)
+{
+  NiriWayland *self = data;
+  g_autofree char *map = NULL;
+  struct xkb_keymap *keymap;
+  struct xkb_state *state;
+  gpointer mapped;
+
+  (void) keyboard;
+
+  if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size == 0) {
+    close (fd);
+    return;
+  }
+
+  mapped = mmap (NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+  close (fd);
+  if (mapped == MAP_FAILED) {
+    g_warning ("niri-panel: failed to map keyboard keymap: %s",
+               g_strerror (errno));
+    return;
+  }
+
+  map = g_strndup (mapped, size);
+  munmap (mapped, size);
+
+  if (!self->xkb_context) {
+    g_warning ("niri-panel: no xkb context for keyboard keymap");
+    return;
+  }
+
+  keymap = xkb_keymap_new_from_string (self->xkb_context, map,
+                                       XKB_KEYMAP_FORMAT_TEXT_V1,
+                                       XKB_KEYMAP_COMPILE_NO_FLAGS);
+  if (!keymap) {
+    g_warning ("niri-panel: failed to compile keyboard keymap");
+    return;
+  }
+
+  state = xkb_state_new (keymap);
+  if (!state) {
+    g_warning ("niri-panel: failed to create keyboard state");
+    xkb_keymap_unref (keymap);
+    return;
+  }
+
+  if (self->xkb_state)
+    xkb_state_unref (self->xkb_state);
+  if (self->xkb_keymap)
+    xkb_keymap_unref (self->xkb_keymap);
+  self->xkb_keymap = keymap;
+  self->xkb_state = state;
+}
+
+static void
+keyboard_enter (void               *data,
+                struct wl_keyboard *keyboard,
+                uint32_t            serial,
+                struct wl_surface *surface,
+                struct wl_array   *keys)
+{
+  (void) data;
+  (void) keyboard;
+  (void) serial;
+  (void) surface;
+  (void) keys;
+}
+
+static void
+keyboard_leave (void               *data,
+                struct wl_keyboard *keyboard,
+                uint32_t            serial,
+                struct wl_surface *surface)
+{
+  NiriWayland *self = data;
+
+  (void) keyboard;
+  (void) serial;
+  (void) surface;
+
+  if (self->keyboard_callbacks.leave)
+    self->keyboard_callbacks.leave (self->keyboard_user_data);
+}
+
+static void
+keyboard_key (void               *data,
+              struct wl_keyboard *keyboard,
+              uint32_t            serial,
+              uint32_t            time,
+              uint32_t            key,
+              uint32_t            state)
+{
+  NiriWayland *self = data;
+  xkb_keysym_t keyval;
+  gboolean pressed;
+
+  (void) keyboard;
+  (void) serial;
+
+  if (!self->xkb_state || !self->keyboard_callbacks.key)
+    return;
+
+  keyval = xkb_state_key_get_one_sym (self->xkb_state, key + 8);
+  if (keyval == XKB_KEY_NoSymbol)
+    return;
+
+  pressed = state != WL_KEYBOARD_KEY_STATE_RELEASED;
+  self->keyboard_callbacks.key (self->keyboard_user_data,
+                                time, (guint32) keyval, pressed);
+}
+
+static void
+keyboard_modifiers (void               *data,
+                    struct wl_keyboard *keyboard,
+                    uint32_t            serial,
+                    uint32_t            mods_depressed,
+                    uint32_t            mods_latched,
+                    uint32_t            mods_locked,
+                    uint32_t            group)
+{
+  NiriWayland *self = data;
+
+  (void) keyboard;
+  (void) serial;
+
+  if (self->xkb_state) {
+    xkb_state_update_mask (self->xkb_state,
+                           mods_depressed, mods_latched, mods_locked,
+                           0, 0, group);
+  }
+}
+
+static void
+keyboard_repeat_info (void               *data,
+                      struct wl_keyboard *keyboard,
+                      int32_t             rate,
+                      int32_t             delay)
+{
+  (void) data;
+  (void) keyboard;
+  (void) rate;
+  (void) delay;
+}
+
+static const struct wl_keyboard_listener keyboard_listener = {
+  .keymap = keyboard_keymap,
+  .enter = keyboard_enter,
+  .leave = keyboard_leave,
+  .key = keyboard_key,
+  .modifiers = keyboard_modifiers,
+  .repeat_info = keyboard_repeat_info,
+};
+
+static void
 seat_capabilities (void           *data,
                    struct wl_seat *seat,
                    uint32_t        capabilities)
@@ -191,6 +357,11 @@ seat_capabilities (void           *data,
   if ((capabilities & WL_SEAT_CAPABILITY_POINTER) && !self->pointer) {
     self->pointer = wl_seat_get_pointer (seat);
     wl_pointer_add_listener (self->pointer, &pointer_listener, self);
+  }
+
+  if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) && !self->keyboard) {
+    self->keyboard = wl_seat_get_keyboard (seat);
+    wl_keyboard_add_listener (self->keyboard, &keyboard_listener, self);
   }
 }
 
@@ -595,6 +766,7 @@ niri_wayland_new (const gchar  *display_name,
   self->buffers[0].fd = -1;
   self->buffers[1].fd = -1;
   self->reserve_shm_fd = -1;
+  self->xkb_context = xkb_context_new (XKB_CONTEXT_NO_FLAGS);
 
   self->display = wl_display_connect (display_name);
   if (!self->display) {
@@ -697,7 +869,7 @@ niri_wayland_present (NiriWayland        *self,
   zwlr_layer_surface_v1_set_exclusive_zone (self->layer_surface, -1);
   zwlr_layer_surface_v1_set_keyboard_interactivity (
     self->layer_surface,
-    ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
   zwlr_layer_surface_v1_set_size (self->layer_surface, width, height);
 
   /* Start with the panel strip receiving input; the rest is click-through. */
@@ -783,6 +955,20 @@ niri_wayland_set_pointer_callbacks (NiriWayland                       *self,
   else
     self->pointer_callbacks = (NiriWaylandPointerCallbacks) { 0 };
   self->pointer_user_data = user_data;
+}
+
+void
+niri_wayland_set_keyboard_callbacks (NiriWayland                        *self,
+                                     const NiriWaylandKeyboardCallbacks *callbacks,
+                                     gpointer                            user_data)
+{
+  g_return_if_fail (self != NULL);
+
+  if (callbacks)
+    self->keyboard_callbacks = *callbacks;
+  else
+    self->keyboard_callbacks = (NiriWaylandKeyboardCallbacks) { 0 };
+  self->keyboard_user_data = user_data;
 }
 
 gboolean
@@ -914,6 +1100,10 @@ niri_wayland_set_input_full (NiriWayland  *self,
   }
   wl_surface_set_input_region (self->surface, region);
   wl_region_destroy (region);
+  zwlr_layer_surface_v1_set_keyboard_interactivity (
+    self->layer_surface,
+    full ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
+         : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
   wl_surface_commit (self->surface);
   self->input_full = full;
 
@@ -964,6 +1154,18 @@ niri_wayland_free (NiriWayland *self)
     else
       wl_pointer_destroy (self->pointer);
   }
+  if (self->keyboard) {
+    if (wl_keyboard_get_version (self->keyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION)
+      wl_keyboard_release (self->keyboard);
+    else
+      wl_keyboard_destroy (self->keyboard);
+  }
+  if (self->xkb_state)
+    xkb_state_unref (self->xkb_state);
+  if (self->xkb_keymap)
+    xkb_keymap_unref (self->xkb_keymap);
+  if (self->xkb_context)
+    xkb_context_unref (self->xkb_context);
   if (self->seat) {
     if (wl_seat_get_version (self->seat) >= WL_SEAT_RELEASE_SINCE_VERSION)
       wl_seat_release (self->seat);

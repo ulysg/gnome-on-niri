@@ -1,10 +1,9 @@
 # GNOME Shell Top Bar as a Layer-Shell Surface on Niri — Plan
 
 Status: **milestone 0 + exclusive zone + pointer/live-update + Niri workspace indicator
-implemented** (submodules pinned to 51.2; native addon builds against installed GNOME
-Shell/Mutter 51.2; panel visible and exclusive on Niri host; pointer forwarding and live
-capture added; Activities workspace dots synced with Niri IPC; keyboard forwarding not yet
-implemented).
++ keyboard forwarding implemented** (submodules pinned to 51.2; native addon builds against
+installed GNOME Shell/Mutter 51.2; panel visible and exclusive on Niri host; pointer and
+XKB-translated keyboard input forwarded; Activities workspace dots synced with Niri IPC).
 
 Target: GNOME Shell **51.2**, used as a git submodule and kept **unmodified**, with our code
 outside it wherever possible. First deliverable is intentionally very small: show the panel

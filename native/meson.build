@@ -13,6 +13,7 @@ clutter_dep = dependency('mutter-clutter-51', version: '>= 51.0')
 cogl_dep = dependency('mutter-cogl-51', version: '>= 51.0')
 mtk_dep = dependency('mutter-mtk-51', version: '>= 51.0')
 wayland_client_dep = dependency('wayland-client')
+xkbcommon_dep = dependency('xkbcommon')
 wayland_protocols_dep = dependency('wayland-protocols')
 
 wayland_scanner = find_program('wayland-scanner')
@@ -54,6 +55,7 @@ niri_lib = shared_library('niri-panel',
     cogl_dep,
     mtk_dep,
     wayland_client_dep,
+    xkbcommon_dep,
   ],
   c_args: [
     '-D_GNU_SOURCE',
@@ -85,6 +87,7 @@ gnome.generate_gir(niri_lib,
     cogl_dep,
     mtk_dep,
     wayland_client_dep,
+    xkbcommon_dep,
   ],
   install: false,
 )

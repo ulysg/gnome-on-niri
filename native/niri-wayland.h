@@ -16,6 +16,13 @@ typedef struct
   void (*leave)  (gpointer user_data);
 } NiriWaylandPointerCallbacks;
 
+typedef struct
+{
+  void (*key)   (gpointer user_data, guint32 time,
+                 guint32 keyval, gboolean pressed);
+  void (*leave) (gpointer user_data);
+} NiriWaylandKeyboardCallbacks;
+
 NiriWayland *niri_wayland_new (const gchar  *display_name,
                                GError      **error);
 
@@ -32,6 +39,10 @@ gboolean niri_wayland_present (NiriWayland        *self,
 void niri_wayland_set_pointer_callbacks (NiriWayland                        *self,
                                          const NiriWaylandPointerCallbacks  *callbacks,
                                          gpointer                            user_data);
+
+void niri_wayland_set_keyboard_callbacks (NiriWayland                         *self,
+                                          const NiriWaylandKeyboardCallbacks  *callbacks,
+                                          gpointer                             user_data);
 
 gboolean niri_wayland_is_buffer_busy (NiriWayland *self);
 

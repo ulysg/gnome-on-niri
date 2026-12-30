@@ -10,6 +10,8 @@ Presents the original GNOME Shell top bar as a Wayland layer-shell surface on
 - captures raw premultiplied BGRA (no PNG) and updates frames live on stage paint;
 - presents a transparent layer-shell surface with pointer input forwarded into
   headless GNOME Shell;
+- pointer and keyboard input are forwarded into headless GNOME Shell; keyboard
+  keys are translated with the host XKB keymap;
 - input region is panel-only normally and full-surface while a menu/modal grab is
   active (so click-outside closes menus);
 - reserves the panel height with a separate transparent layer surface using
@@ -61,7 +63,8 @@ It runs `gnome-shell` headless in a private session bus by default
 
 ## Current limitations
 
-- Pointer input works; keyboard input is not forwarded yet.
+- Pointer and basic keyboard input work; IME/compose/dead-key and advanced
+  keyboard features are not handled yet.
 - Live capture is throttled to ~30 Hz; modal/full-screen capture can be heavy
   until damage-region optimization is added.
 - Assumes one top-anchored panel at scale 1 and a virtual monitor matching the
