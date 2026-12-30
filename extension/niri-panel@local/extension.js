@@ -6,8 +6,35 @@ import Niri from 'gi://Niri';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
+function restoreHostEnv() {
+    const waylandDisplay = GLib.getenv('NIRI_PANEL_WAYLAND_DISPLAY');
+    if (waylandDisplay)
+        GLib.setenv('WAYLAND_DISPLAY', waylandDisplay, true);
+
+    const dbusAddress = GLib.getenv('NIRI_PANEL_HOST_DBUS_SESSION_BUS_ADDRESS');
+    if (dbusAddress)
+        GLib.setenv('DBUS_SESSION_BUS_ADDRESS', dbusAddress, true);
+    else
+        GLib.unsetenv('DBUS_SESSION_BUS_ADDRESS');
+
+    const xdgConfigHome = GLib.getenv('NIRI_PANEL_HOST_XDG_CONFIG_HOME');
+    if (xdgConfigHome)
+        GLib.setenv('XDG_CONFIG_HOME', xdgConfigHome, true);
+    else
+        GLib.unsetenv('XDG_CONFIG_HOME');
+
+    const gsettingsBackend = GLib.getenv('NIRI_PANEL_HOST_GSETTINGS_BACKEND');
+    if (gsettingsBackend)
+        GLib.setenv('GSETTINGS_BACKEND', gsettingsBackend, true);
+    else
+        GLib.unsetenv('GSETTINGS_BACKEND');
+
+    GLib.setenv('XDG_CURRENT_DESKTOP', 'GNOME', true);
+}
+
 export default class NiriPanelExtension extends Extension {
     enable() {
+        restoreHostEnv();
         this._started = false;
         this._hidden = [];
         this._startupId = 0;

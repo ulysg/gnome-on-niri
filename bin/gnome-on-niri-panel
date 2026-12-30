@@ -125,6 +125,13 @@ fi
 
 export NIRI_PANEL_OUTPUT="$OUTPUT"
 
+HOST_DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}"
+HOST_XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-}"
+HOST_GSETTINGS_BACKEND="${GSETTINGS_BACKEND:-}"
+export NIRI_PANEL_HOST_DBUS_SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS"
+export NIRI_PANEL_HOST_XDG_CONFIG_HOME="$HOST_XDG_CONFIG_HOME"
+export NIRI_PANEL_HOST_GSETTINGS_BACKEND="$HOST_GSETTINGS_BACKEND"
+
 # Headless Mutter has no physical monitor size, so set its scale explicitly
 # through an isolated keyfile GSettings store to avoid touching user settings.
 CONFIG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gnome-on-niri.XXXXXX")"
@@ -145,7 +152,25 @@ SHELL_ARGS=(
 )
 
 if [[ "${NIRI_PANEL_SHARED_BUS:-0}" != "1" ]] && command -v dbus-run-session >/dev/null 2>&1; then
-    dbus-run-session -- "$GNOME_SHELL" "${SHELL_ARGS[@]}"
+    # Run gsd-rfkill on the private bus so GNOME's Bluetooth/airplane-mode
+    # quick settings have the org.gnome.SettingsDaemon.Rfkill service.
+    dbus-run-session -- bash -c '
+        rfkill_pid=""
+        cleanup() {
+            if [[ -n "$rfkill_pid" ]]; then
+                kill "$rfkill_pid" 2>/dev/null || true
+                wait "$rfkill_pid" 2>/dev/null || true
+            fi
+        }
+        trap cleanup EXIT
+        if [[ -x /usr/libexec/gsd-rfkill ]]; then
+            /usr/libexec/gsd-rfkill >/dev/null 2>&1 &
+            rfkill_pid=$!
+            sleep 0.2
+        fi
+        "$@"
+        exit $?
+    ' bash "$GNOME_SHELL" "${SHELL_ARGS[@]}"
 else
     "$GNOME_SHELL" "${SHELL_ARGS[@]}"
 fi

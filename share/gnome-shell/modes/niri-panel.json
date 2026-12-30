@@ -6,7 +6,7 @@
   "hasWmMenus": false,
   "hasRunDialog": false,
   "allowScreencast": false,
-  "allowSettings": false,
+  "allowSettings": true,
   "showCalendarEvents": true,
   "showWelcomeDialog": false,
   "isLocked": false,
