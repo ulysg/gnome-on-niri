@@ -4,7 +4,7 @@ Release:        1%{?dist}
 Summary:        Present the GNOME Shell top bar as a layer-shell surface on Niri
 License:        GPL-2.0-or-later
 URL:            https://github.com/ulysg/gnome-on-niri
-Source0:        %{name}-%{version}.tar.gz
+Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz
 
 BuildRequires:  gcc
 BuildRequires:  meson >= 1.3.0
