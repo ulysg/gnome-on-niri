@@ -173,6 +173,7 @@ export default class NiriPanelExtension extends Extension {
         this._dash = null;
         this._dashBox = null;
         this._dashVisible = false;
+        this._dashAnimId = 0;
         this._dashSignalIds = [];
         this._volumeOutput = null;
         this._volumeControl = null;
@@ -188,6 +189,7 @@ export default class NiriPanelExtension extends Extension {
         this._brightnessTimerId = 0;
         this._overview = null;
         this._originalOverviewToggle = null;
+        this._niriOverviewOpen = false;
         this._originalUpdateHotCorners = null;
         this._originalCheckHoveredMenu = null;
         this._activitiesScrollIds = [];
@@ -804,19 +806,58 @@ export default class NiriPanelExtension extends Extension {
             return;
 
         this._dashVisible = true;
+        const wasVisible = this._dashBox.visible;
         this._dashBox.show();
         this._layoutDash(this._dashMonitor());
+
+        const animate = St.Settings.get().enable_animations;
+        const duration = animate ? 100 : 0;
+        this._dashAnimId++;
+
+        if (duration > 0) {
+            if (!wasVisible)
+                this._dash.opacity = 0;
+            this._dash.ease({
+                opacity: 255,
+                duration,
+                mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            });
+        } else {
+            this._dash.opacity = 255;
+        }
         this._updateInputRects();
     }
 
-    _hideDash() {
+    _hideDash(animate = true) {
         if (!this._dashBox || !this._dashVisible)
             return;
 
         this._dashVisible = false;
         this._closeDashMenus();
-        this._dashBox.hide();
         this._updateInputRects();
+
+        if (!this._dash) {
+            this._dashBox.hide();
+            return;
+        }
+
+        const animId = ++this._dashAnimId;
+        const duration = animate && St.Settings.get().enable_animations ? 100 : 0;
+        if (duration > 0) {
+            this._dash.ease({
+                opacity: 0,
+                duration,
+                mode: Clutter.AnimationMode.EASE_IN_QUAD,
+                onComplete: () => {
+                    if (this._dashAnimId === animId && !this._dashVisible &&
+                        this._dashBox)
+                        this._dashBox.hide();
+                },
+            });
+        } else {
+            this._dash.opacity = 255;
+            this._dashBox.hide();
+        }
     }
 
     _closeDashMenus() {
@@ -1315,7 +1356,9 @@ export default class NiriPanelExtension extends Extension {
             if (id !== null && id !== undefined)
                 this._closeActiveMenus();
         } else if (event.OverviewOpenedOrClosed) {
-            if (event.OverviewOpenedOrClosed.is_open) {
+            const isOpen = event.OverviewOpenedOrClosed.is_open;
+            this._setNiriOverviewState(isOpen);
+            if (isOpen) {
                 this._closeActiveMenus();
                 Niri.clear_keyboard_focus();
                 this._showDash();
@@ -1323,6 +1366,14 @@ export default class NiriPanelExtension extends Extension {
                 this._hideDash();
             }
         }
+    }
+
+    _setNiriOverviewState(isOpen) {
+        if (this._niriOverviewOpen === isOpen)
+            return;
+
+        this._niriOverviewOpen = isOpen;
+        this._overview?.emit(isOpen ? 'showing' : 'hiding');
     }
 
     _findWorkspaceIndicators(panel) {
@@ -1527,7 +1578,7 @@ export default class NiriPanelExtension extends Extension {
         this._messageTray = null;
         this._bannerBin = null;
         this._setNotificationInputRect(null);
-        this._hideDash();
+        this._hideDash(false);
 
         if (this._volumeRetryId) {
             GLib.source_remove(this._volumeRetryId);
@@ -1554,6 +1605,7 @@ export default class NiriPanelExtension extends Extension {
         }
         this._backlights = [];
 
+        this._setNiriOverviewState(false);
         if (this._overview && this._originalOverviewToggle) {
             this._overview.toggle = this._originalOverviewToggle;
             this._overview = null;
