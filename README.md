@@ -33,6 +33,9 @@ Presents the original GNOME Shell top bar as a Wayland layer-shell surface on
   the calendar popup) using GNOME Shell's original notification daemon;
 - shows GNOME's volume and brightness OSD when the host volume or backlight
   changes (e.g. from Niri media/brightness key bindings);
+- redirects GNOME's screenshot button/UI to Niri's screenshot action
+  (`niri msg action screenshot`, overridable with
+  `NIRI_PANEL_SCREENSHOT_COMMAND`);
 - shows GNOME's original overview Dash at the bottom center while Niri's
   overview is open (fading in and out quickly), including pinned favorites and
   running apps tracked from
@@ -123,7 +126,7 @@ XDG_CURRENT_DESKTOP` from the Niri session (or use Niri's systemd integration).
 
 - Pointer and basic keyboard input work; IME/compose/dead-key and advanced
   keyboard features are not handled yet.
-- Live capture is throttled to ~30 Hz and uses Clutter redraw-clip damage
+- Live capture is throttled to ~60 Hz and uses Clutter redraw-clip damage
   regions to capture only changed rectangles; only damaged regions are copied
   into the SHM buffers, though each output still keeps a full master image.
 - Presents one top-anchored panel on each Niri output; output hotplug,

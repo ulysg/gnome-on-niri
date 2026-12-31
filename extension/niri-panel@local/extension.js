@@ -82,6 +82,21 @@ function spawnHostCommand(argv) {
     }
 }
 
+function openNiriScreenshot(action = 'screenshot') {
+    const command = GLib.getenv('NIRI_PANEL_SCREENSHOT_COMMAND');
+    if (command) {
+        try {
+            GLib.spawn_command_line_async(command);
+        } catch (e) {
+            logError(e, `niri-panel: failed to run screenshot command '${command}'`);
+        }
+        return;
+    }
+
+    const niriBin = GLib.getenv('NIRI_PANEL_NIRI_BIN') || 'niri';
+    spawnHostCommand([niriBin, 'msg', 'action', action]);
+}
+
 function lockSession() {
     let command = GLib.getenv('NIRI_PANEL_LOCK_COMMAND');
     if (!command) {
@@ -190,6 +205,7 @@ export default class NiriPanelExtension extends Extension {
         this._overview = null;
         this._originalOverviewToggle = null;
         this._niriOverviewOpen = false;
+        this._originalScreenshotOpen = null;
         this._originalUpdateHotCorners = null;
         this._originalCheckHoveredMenu = null;
         this._activitiesScrollIds = [];
@@ -208,6 +224,7 @@ export default class NiriPanelExtension extends Extension {
         this._setupVolumeOSD();
         this._setupBrightnessOSD();
         this._setupOverview();
+        this._setupScreenshot();
         this._disableHotCorners();
         this._disableMenuHoverSwitch();
         this._setupPanels();
@@ -327,6 +344,21 @@ export default class NiriPanelExtension extends Extension {
             const niriBin = GLib.getenv('NIRI_PANEL_NIRI_BIN') || 'niri';
             Niri.clear_keyboard_focus();
             spawnHostCommand([niriBin, 'msg', 'action', 'toggle-overview']);
+        };
+    }
+
+    _setupScreenshot() {
+        if (!Main.screenshotUI?.open)
+            return;
+
+        this._originalScreenshotOpen = Main.screenshotUI.open;
+        Main.screenshotUI.open = (mode, ...args) => {
+            if (mode === undefined || mode === 0) {
+                openNiriScreenshot();
+                return Promise.resolve();
+            }
+            return this._originalScreenshotOpen.call(
+                Main.screenshotUI, mode, ...args);
         };
     }
 
@@ -488,10 +520,8 @@ export default class NiriPanelExtension extends Extension {
         this._dashBox.add_child(this._dash);
 
         const showApps = this._dash._showAppsIcon;
-        if (showApps) {
-            showApps.icon.set_size(this._dash.iconSize, this._dash.iconSize);
+        if (showApps)
             showApps.hide();
-        }
         this._dash.showAppsButton.reactive = false;
         this._dash.showAppsButton.can_focus = false;
 
@@ -791,6 +821,12 @@ export default class NiriPanelExtension extends Extension {
     _layoutDash(monitor) {
         if (!this._dash || !this._dashBox || !monitor)
             return;
+
+        const showApps = this._dash._showAppsIcon;
+        if (showApps?.icon) {
+            const size = this._dash.iconSize + 12;
+            showApps.icon.set_size(size, size);
+        }
 
         const maxHeight = Math.max(1, Math.round(monitor.height * 0.16));
         this._dash.setMaxSize(monitor.width, maxHeight);
@@ -1606,6 +1642,10 @@ export default class NiriPanelExtension extends Extension {
         this._backlights = [];
 
         this._setNiriOverviewState(false);
+        if (this._originalScreenshotOpen && Main.screenshotUI) {
+            Main.screenshotUI.open = this._originalScreenshotOpen;
+            this._originalScreenshotOpen = null;
+        }
         if (this._overview && this._originalOverviewToggle) {
             this._overview.toggle = this._originalOverviewToggle;
             this._overview = null;

@@ -588,7 +588,7 @@ tick_cb (gpointer user_data)
     const guint8 *data;
     GError *error = NULL;
 
-    if (++o->tick_count >= 33) {
+    if (++o->tick_count >= 60) {
       o->tick_count = 0;
       o->dirty = TRUE;
     }
@@ -988,7 +988,7 @@ niri_start (GObject     *stage,
   p->paint_view_id =
     g_signal_connect (clutter_stage, "paint-view",
                       G_CALLBACK (on_stage_paint_view), p);
-  p->tick_id = g_timeout_add (30, tick_cb, p);
+  p->tick_id = g_timeout_add (16, tick_cb, p);
 
   return TRUE;
 
