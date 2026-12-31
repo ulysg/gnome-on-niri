@@ -1,19 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PREFIX="$ROOT/build/prefix"
-NATIVE_BUILD="$ROOT/build/native"
-DATA_DIR="$ROOT/build/data"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SELF_DIR/.." && pwd)"
+PREFIX=""
+NATIVE_BUILD=""
+DATA_DIR=""
 
-if [[ -x "$PREFIX/bin/gnome-shell" ]]; then
-    GNOME_SHELL="$PREFIX/bin/gnome-shell"
-    export LD_LIBRARY_PATH="$PREFIX/lib:$PREFIX/lib/mutter-51:$PREFIX/lib/gnome-shell:$NATIVE_BUILD:${LD_LIBRARY_PATH:-}"
-    export GI_TYPELIB_PATH="$PREFIX/lib:$PREFIX/lib/mutter-51:$PREFIX/lib/gnome-shell:$NATIVE_BUILD:${GI_TYPELIB_PATH:-}"
+SYS_LIBDIR=""
+for candidate in /usr/lib64 /usr/lib; do
+    if [[ -d "$candidate/mutter-51" ]]; then
+        SYS_LIBDIR="$candidate"
+        break
+    fi
+done
+SYS_LIBDIR="${SYS_LIBDIR:-/usr/lib64}"
+
+if [[ -d "$ROOT/native" && -d "$ROOT/extension" && -d "$ROOT/share" ]]; then
+    PREFIX="$ROOT/build/prefix"
+    NATIVE_BUILD="$ROOT/build/native"
+    DATA_DIR="$ROOT/build/data"
+    if [[ -x "$PREFIX/bin/gnome-shell" ]]; then
+        GNOME_SHELL="$PREFIX/bin/gnome-shell"
+        export LD_LIBRARY_PATH="$PREFIX/lib:$PREFIX/lib/mutter-51:$PREFIX/lib/gnome-shell:$NATIVE_BUILD:${LD_LIBRARY_PATH:-}"
+        export GI_TYPELIB_PATH="$PREFIX/lib:$PREFIX/lib/mutter-51:$PREFIX/lib/gnome-shell:$NATIVE_BUILD:${GI_TYPELIB_PATH:-}"
+    else
+        GNOME_SHELL="${GNOME_SHELL:-/usr/bin/gnome-shell}"
+        export LD_LIBRARY_PATH="$NATIVE_BUILD:${LD_LIBRARY_PATH:-}"
+        export GI_TYPELIB_PATH="$NATIVE_BUILD:$SYS_LIBDIR/mutter-51:$SYS_LIBDIR/gnome-shell:${GI_TYPELIB_PATH:-}"
+    fi
 else
+    LIBDIR="${NIRI_PANEL_LIBDIR:-$SYS_LIBDIR}"
+    NATIVE_BUILD="${NIRI_PANEL_NATIVE_DIR:-$LIBDIR/gnome-on-niri}"
     GNOME_SHELL="${GNOME_SHELL:-/usr/bin/gnome-shell}"
     export LD_LIBRARY_PATH="$NATIVE_BUILD:${LD_LIBRARY_PATH:-}"
-    export GI_TYPELIB_PATH="$NATIVE_BUILD:/usr/lib64/mutter-51:/usr/lib64/gnome-shell:${GI_TYPELIB_PATH:-}"
+    export GI_TYPELIB_PATH="$NATIVE_BUILD:$LIBDIR/mutter-51:$LIBDIR/gnome-shell:${GI_TYPELIB_PATH:-}"
 fi
 
 if [[ ! -x "$GNOME_SHELL" ]]; then
@@ -24,11 +45,13 @@ fi
 if [[ ! -f "$NATIVE_BUILD/libniri-panel.so" ||
       ! -f "$NATIVE_BUILD/Niri-1.0.typelib" ||
       ! -f "$NATIVE_BUILD/libniri-panel-dbus.so" ]]; then
-    echo "Native addon not built; run scripts/build.sh first" >&2
+    echo "Native addon not found in $NATIVE_BUILD; run scripts/build.sh first" >&2
     exit 1
 fi
 
-export XDG_DATA_DIRS="$DATA_DIR:$PREFIX/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+if [[ -n "$DATA_DIR" ]]; then
+    export XDG_DATA_DIRS="$DATA_DIR:$PREFIX/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+fi
 
 HOST_WAYLAND_DISPLAY="${NIRI_PANEL_WAYLAND_DISPLAY:-${WAYLAND_DISPLAY:-wayland-1}}"
 export NIRI_PANEL_WAYLAND_DISPLAY="$HOST_WAYLAND_DISPLAY"

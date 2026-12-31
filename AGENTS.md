@@ -20,7 +20,7 @@ Key architecture:
     for startup, starts the native presenter in `niri-panel` mode, and syncs
     the Activities workspace dots with Niri via `niri msg --json event-stream`).
   - `share/gnome-shell/modes/niri-panel.json`: custom GNOME Shell session mode.
-  - `bin/gnome-on-niri-panel`: launcher.
+  - `bin/gnome-on-niri`: launcher.
   - `scripts/build.sh`: builds the native addon (and optionally the submodules).
 - Current milestone: panel rendered on a transparent full-output layer surface,
   exclusive-zone reservation works, live raw capture updates on stage paint,
@@ -83,13 +83,13 @@ Key architecture:
 
 ```sh
 ./scripts/build.sh          # build native addon against installed GNOME/Mutter 51.2
-./bin/gnome-on-niri-panel   # run on host Niri (needs host WAYLAND_DISPLAY socket)
+./bin/gnome-on-niri         # run on host Niri (needs host WAYLAND_DISPLAY socket)
 ```
 
 Host launcher:
 
 ```sh
-./bin/gnome-on-niri-panel
+./bin/gnome-on-niri
 ```
 
 Auto-detection uses `niri msg --json outputs`. Optional overrides:
@@ -99,7 +99,7 @@ Auto-detection uses `niri msg --json outputs`. Optional overrides:
 Useful checks in the container (no host Wayland socket required):
 
 - build: `./scripts/build.sh`
-- script syntax: `bash -n scripts/build.sh bin/gnome-on-niri-panel`
+- script syntax: `bash -n scripts/build.sh bin/gnome-on-niri`
 - headless extension smoke test with private `XDG_RUNTIME_DIR` and
   `dbus-run-session`, using `--headless --no-x11 --wayland --mode=niri-panel`.
   Without a host display, `Niri.start()` should fail cleanly with

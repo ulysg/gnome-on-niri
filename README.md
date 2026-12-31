@@ -42,7 +42,7 @@ All our code lives in the parent repository.
 ```text
 native/       C GObject-Introspection addon (Niri.start/stop/capture_stage)
 extension/    tiny GJS extension enabling the presenter in niri-panel mode
-share/        niri-panel session mode JSON
+share/        niri-panel session mode JSON and example systemd unit
 bin/          launcher
 scripts/      build helper
 ```
@@ -70,14 +70,14 @@ To build the unmodified submodules into `build/prefix` instead:
 The launcher must see the host Niri Wayland socket (`WAYLAND_DISPLAY`):
 
 ```sh
-./bin/gnome-on-niri-panel
+./bin/gnome-on-niri
 ```
 
-It queries `niri msg --json outputs` to find the focused output's logical size,
-host scale, and name, then launches headless GNOME Shell with a matching virtual
-monitor and buffer scale. If auto-detection is not possible, you can still set
-`NIRI_PANEL_WIDTH`, `NIRI_PANEL_HEIGHT` (both logical), and optionally
-`NIRI_PANEL_SCALE` (render scale) or `NIRI_PANEL_OUTPUT` manually.
+It queries `niri msg --json outputs` to detect all outputs' logical size, host
+scale, and name, then launches headless GNOME Shell with a matching virtual
+monitor and buffer scale for each output. If auto-detection is not possible, you
+can still set `NIRI_PANEL_WIDTH`, `NIRI_PANEL_HEIGHT` (both logical), and
+optionally `NIRI_PANEL_SCALE` (render scale) or `NIRI_PANEL_OUTPUT` manually.
 
 Niri session instances (`niri --session`) own `org.gnome.Shell` for the
 xdg-desktop-portal GNOME interfaces. The launcher preloads a small shim so
@@ -94,6 +94,20 @@ Quick Settings settings button opens GNOME Control Center (`allowSettings` is
 enabled in the session mode). Apps launched from the panel are spawned with the
 host Wayland display, host session bus, host GSettings configuration, and
 `XDG_CURRENT_DESKTOP=GNOME`, so GNOME Settings opens as a normal Niri window.
+
+## Systemd user service
+
+An example user unit is provided at
+`share/systemd/user/gnome-on-niri.service`. It assumes the launcher is
+installed at `/usr/bin/gnome-on-niri`; for a checkout, adjust `ExecStart`
+to the absolute path of `bin/gnome-on-niri` and copy the unit to
+`~/.config/systemd/user/`.
+
+The unit restarts on failure and stops with `graphical-session.target`. It only
+starts when the systemd user environment contains `WAYLAND_DISPLAY` and
+`NIRI_SOCKET`; if Niri does not import them, run
+`systemctl --user import-environment WAYLAND_DISPLAY NIRI_SOCKET
+XDG_CURRENT_DESKTOP` from the Niri session (or use Niri's systemd integration).
 
 ## Current limitations
 

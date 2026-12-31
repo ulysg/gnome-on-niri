@@ -71,7 +71,7 @@ gnome-on-niri/
 │   └── extension.js
 ├── share/gnome-shell/modes/
 │   └── niri-panel.json
-├── bin/gnome-on-niri-panel      # launcher
+├── bin/gnome-on-niri            # launcher
 ├── scripts/build.sh             # configure/build unmodified submodules + addon
 └── build/                       # ignored build output / local prefix
 ```
@@ -177,7 +177,7 @@ Code surface should stay tiny:
    - Mode flags from section 6; panel layout minimal (`dateMenu` center, `quickSettings`
      right initially).
 
-5. **`bin/gnome-on-niri-panel` + `scripts/build.sh` (~60 lines total)**
+5. **`bin/gnome-on-niri` + `scripts/build.sh` (~60 lines total)**
    - Build unmodified Mutter 51.2 + GNOME Shell 51.2 into `build/prefix` (or use existing
      prefix), build our native addon + typelib.
    - Launch built gnome-shell with:

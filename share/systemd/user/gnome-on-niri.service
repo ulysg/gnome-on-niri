@@ -1,0 +1,18 @@
+[Unit]
+Description=GNOME Shell top bar on Niri
+Documentation=https://github.com/ulysg/gnome-on-niri
+After=graphical-session.target
+PartOf=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+ConditionEnvironment=NIRI_SOCKET
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/gnome-on-niri
+Restart=on-failure
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=10
+
+[Install]
+WantedBy=graphical-session.target
