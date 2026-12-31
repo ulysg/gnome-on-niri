@@ -64,6 +64,12 @@ niri_lib = shared_library('niri-panel',
   install: false,
 )
 
+shared_library('niri-panel-dbus',
+  ['niri-panel-dbus.c'],
+  dependencies: [glib_dep, gobject_dep, gio_dep],
+  install: false,
+)
+
 gnome.generate_gir(niri_lib,
   sources: [files('niri-panel.h')],
   namespace: 'Niri',

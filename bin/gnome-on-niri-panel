@@ -21,7 +21,9 @@ if [[ ! -x "$GNOME_SHELL" ]]; then
     exit 1
 fi
 
-if [[ ! -f "$NATIVE_BUILD/libniri-panel.so" || ! -f "$NATIVE_BUILD/Niri-1.0.typelib" ]]; then
+if [[ ! -f "$NATIVE_BUILD/libniri-panel.so" ||
+      ! -f "$NATIVE_BUILD/Niri-1.0.typelib" ||
+      ! -f "$NATIVE_BUILD/libniri-panel-dbus.so" ]]; then
     echo "Native addon not built; run scripts/build.sh first" >&2
     exit 1
 fi
@@ -277,4 +279,5 @@ SHELL_ARGS=(
 )
 
 export DBUS_SESSION_BUS_ADDRESS="$SESSION_BUS_ADDRESS"
-"$GNOME_SHELL" "${SHELL_ARGS[@]}"
+LD_PRELOAD="$NATIVE_BUILD/libniri-panel-dbus.so${LD_PRELOAD:+:$LD_PRELOAD}" \
+    "$GNOME_SHELL" "${SHELL_ARGS[@]}"

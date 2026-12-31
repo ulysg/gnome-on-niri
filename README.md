@@ -78,6 +78,11 @@ monitor and buffer scale. If auto-detection is not possible, you can still set
 `NIRI_PANEL_WIDTH`, `NIRI_PANEL_HEIGHT` (both logical), and optionally
 `NIRI_PANEL_SCALE` (render scale) or `NIRI_PANEL_OUTPUT` manually.
 
+Niri session instances (`niri --session`) own `org.gnome.Shell` for the
+xdg-desktop-portal GNOME interfaces. The launcher preloads a small shim so
+GNOME Shell can take over that name with `REPLACE_EXISTING` while the panel runs;
+Niri reacquires it when the panel exits.
+
 The launcher exposes the host session bus to headless GNOME Shell through a
 filtered `xdg-dbus-proxy` policy, so host-integrated services (calendar/EDS,
 GNOME Weather, GNOME Clocks, dconf) work without taking over host notification
