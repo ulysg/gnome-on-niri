@@ -32,7 +32,13 @@ Presents the original GNOME Shell top bar as a Wayland layer-shell surface on
 - shows GNOME notifications (banners over Niri apps and the notification list in
   the calendar popup) using GNOME Shell's original notification daemon;
 - shows GNOME's volume and brightness OSD when the host volume or backlight
-  changes (e.g. from Niri media/brightness key bindings).
+  changes (e.g. from Niri media/brightness key bindings);
+- shows GNOME's original overview Dash at the bottom center while Niri's
+  overview is open, including pinned favorites and running apps tracked from
+  Niri's window list; clicking a running app focuses its Niri window and closes
+  the overview, while right-clicking lists all of that app's Niri windows and
+  stopped favorites launch normally (the Show Apps button is hidden since
+  GNOME's app grid is not presented).
 
 `gnome-shell/` and `mutter/` are pristine submodules pinned to tag **51.2**.
 All our code lives in the parent repository.

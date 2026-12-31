@@ -1,8 +1,11 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Shell from 'gi://Shell';
+import St from 'gi://St';
 import Niri from 'gi://Niri';
 
+import * as Dash from 'resource:///org/gnome/shell/ui/dash.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as Panel from 'resource:///org/gnome/shell/ui/panel.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
@@ -165,7 +168,12 @@ export default class NiriPanelExtension extends Extension {
         this._bannerActor = null;
         this._bannerSignalIds = [];
         this._bannerActorSignalIds = [];
-        this._bannerRectKey = null;
+        this._bannerRect = null;
+        this._inputRectsKey = null;
+        this._dash = null;
+        this._dashBox = null;
+        this._dashVisible = false;
+        this._dashSignalIds = [];
         this._volumeOutput = null;
         this._volumeControl = null;
         this._volumeControlSignalIds = [];
@@ -211,6 +219,12 @@ export default class NiriPanelExtension extends Extension {
         this._niriCancellable = null;
         this._niriWorkspaces = [];
         this._niriFocusedId = null;
+        this._niriWindows = new Map();
+        this._niriRunningApps = new Map();
+        this._niriAppOverrides = new Map();
+        this._niriAppCache = new Map();
+        this._unresolvedNiriAppIds = new Set();
+        this._setupDash();
 
         this._hideShellBackground();
         this._startNiriWorkspaceWatcher();
@@ -450,6 +464,435 @@ export default class NiriPanelExtension extends Extension {
                     entry.panel.closeCalendar();
             }
         };
+    }
+
+    _setupDash() {
+        const layoutManager = Main.layoutManager;
+
+        this._dashBox = new St.Widget({
+            name: 'niri-dash-overlay',
+            reactive: true,
+            visible: false,
+            layout_manager: new Clutter.BinLayout(),
+        });
+        layoutManager.addChrome(this._dashBox, {
+            affectsStruts: false,
+            trackFullscreen: false,
+        });
+
+        this._dash = new Dash.Dash();
+        this._dash.x_expand = true;
+        this._dash.y_expand = true;
+        this._dashBox.add_child(this._dash);
+
+        const showApps = this._dash._showAppsIcon;
+        if (showApps) {
+            showApps.icon.set_size(this._dash.iconSize, this._dash.iconSize);
+            showApps.hide();
+        }
+        this._dash.showAppsButton.reactive = false;
+        this._dash.showAppsButton.can_focus = false;
+
+        const appSystem = Shell.AppSystem.get_default();
+        const getRunning = appSystem.get_running.bind(appSystem);
+        this._dash._appSystem = {
+            get_running: () => {
+                const running = getRunning();
+                const seen = new Set(running.map(app => app.get_id()));
+                for (const entry of this._niriRunningApps.values()) {
+                    const id = entry.app.get_id();
+                    if (seen.has(id))
+                        continue;
+                    seen.add(id);
+                    running.push(entry.app);
+                }
+                return running;
+            },
+        };
+
+        const update = () => this._updateInputRects();
+        const actors = [
+            this._dashBox,
+            this._dash,
+            this._dash._dashContainer,
+            this._dash._box,
+        ];
+        for (const actor of actors) {
+            if (!actor)
+                continue;
+            for (const signal of [
+                'notify::allocation',
+                'notify::position',
+                'notify::size',
+                'notify::mapped',
+                'notify::visible',
+            ]) {
+                this._dashSignalIds.push(
+                    [actor, actor.connect(signal, update)]);
+            }
+        }
+
+        const onItemChanged = (_box, item) => {
+            this._hookDashItem(item);
+            if (this._dashVisible)
+                this._layoutDash(this._dashMonitor());
+        };
+        for (const signal of ['child-added', 'child-removed']) {
+            const id = this._dash._box.connect(signal, onItemChanged);
+            this._dashSignalIds.push([this._dash._box, id]);
+        }
+        for (const item of this._dash._box.get_children())
+            this._hookDashItem(item);
+
+        const iconSizeId = this._dash.connect('icon-size-changed', () => {
+            if (this._dashVisible)
+                this._layoutDash(this._dashMonitor());
+        });
+        this._dashSignalIds.push([this._dash, iconSizeId]);
+    }
+
+    _lookupNiriApp(appId, pid = 0) {
+        const key = appId ? `id:${appId}` : `pid:${pid}`;
+        if (this._niriAppCache.has(key))
+            return this._niriAppCache.get(key);
+
+        const appSystem = Shell.AppSystem.get_default();
+        let app = null;
+
+        if (appId) {
+            const id = appId.endsWith('.desktop') ? appId : `${appId}.desktop`;
+            app = appSystem.lookup_app(id) ??
+                appSystem.lookup_desktop_wmclass(appId) ??
+                appSystem.lookup_startup_wmclass(appId);
+
+            if (!app) {
+                const lowerId = id.toLowerCase();
+                const lower = appId.toLowerCase();
+                for (const info of appSystem.get_installed()) {
+                    const infoId = info.get_id();
+                    if (!infoId)
+                        continue;
+                    const wmClass = info.get_string?.('StartupWMClass');
+                    if (infoId.toLowerCase() !== lowerId &&
+                        (!wmClass || wmClass.toLowerCase() !== lower))
+                        continue;
+                    app = appSystem.lookup_app(infoId);
+                    if (app)
+                        break;
+                }
+            }
+        }
+
+        if (!app && pid > 0)
+            app = this._lookupNiriAppByPid(pid);
+
+        if (app) {
+            this._niriAppCache.set(key, app);
+        } else if (!this._unresolvedNiriAppIds.has(key)) {
+            this._unresolvedNiriAppIds.add(key);
+            log(`niri-panel: no desktop app found for Niri window app_id '${appId ?? ''}' pid ${pid}`);
+        }
+
+        return app;
+    }
+
+    _lookupNiriAppByPid(pid) {
+        const names = new Set();
+        try {
+            const exe = GLib.file_read_link(`/proc/${pid}/exe`);
+            if (exe)
+                names.add(GLib.path_get_basename(exe).toLowerCase());
+        } catch {
+            // Process may have exited or be inaccessible.
+        }
+        try {
+            const [ok, bytes] = GLib.file_get_contents(`/proc/${pid}/comm`);
+            if (ok)
+                names.add(new TextDecoder().decode(bytes).trim().toLowerCase());
+        } catch {
+            // Ignore inaccessible process metadata.
+        }
+        if (names.size === 0)
+            return null;
+
+        const appSystem = Shell.AppSystem.get_default();
+        for (const info of appSystem.get_installed()) {
+            const id = info.get_id();
+            if (!id)
+                continue;
+            const appName = id.replace(/\.desktop$/, '').split('.').pop().toLowerCase();
+            const executable = (info.get_executable?.() ?? '')
+                .split('/').pop().toLowerCase();
+            if (!names.has(appName) && !names.has(executable))
+                continue;
+            const app = appSystem.lookup_app(id);
+            if (app)
+                return app;
+        }
+        return null;
+    }
+
+    _niriWindowsForApp(app) {
+        const id = app.get_id();
+        const windows = [];
+        for (const window of this._niriWindows.values()) {
+            if (this._lookupNiriApp(window.app_id, window.pid)?.get_id() === id)
+                windows.push(window);
+        }
+        return windows;
+    }
+
+    _niriWindowForApp(app) {
+        const windows = this._niriWindowsForApp(app);
+        return windows.find(w => w.is_focused) ?? windows[0] ?? null;
+    }
+
+    _createNiriWindowProxy(window) {
+        return {
+            _niriWindowId: window.id,
+            title: window.title ?? '',
+            skip_taskbar: false,
+            get_workspace: () => ({
+                index: () => global.workspace_manager.get_active_workspace_index(),
+            }),
+            activate: () => this._focusNiriWindow(window, true),
+            connectObject: () => {},
+            disconnectObject: () => {},
+        };
+    }
+
+    _focusNiriWindow(window, closeOverview) {
+        const niriBin = GLib.getenv('NIRI_PANEL_NIRI_BIN') || 'niri';
+        spawnHostCommand([niriBin, 'msg', 'action', 'focus-window',
+            '--id', String(window.id)]);
+        if (!closeOverview || !this._dashVisible)
+            return;
+        this._hideDash();
+        spawnHostCommand([niriBin, 'msg', 'action', 'toggle-overview']);
+    }
+
+    _restoreNiriApp(app) {
+        delete app.state;
+        delete app.activate;
+        delete app.request_quit;
+        delete app.get_windows;
+    }
+
+    _syncNiriApps() {
+        const next = new Map();
+
+        for (const window of this._niriWindows.values()) {
+            const app = this._lookupNiriApp(window.app_id, window.pid);
+            if (!app)
+                continue;
+
+            const id = app.get_id();
+            if (!next.has(id))
+                next.set(id, {app});
+        }
+
+        for (const [id, entry] of this._niriAppOverrides) {
+            if (next.has(id))
+                continue;
+            this._restoreNiriApp(entry.app);
+            this._niriAppOverrides.delete(id);
+            entry.app.notify('state');
+            entry.app.emit('windows-changed');
+        }
+
+        for (const [id, entry] of next) {
+            if (this._niriAppOverrides.has(id))
+                continue;
+
+            const app = entry.app;
+            Object.defineProperty(app, 'state', {
+                configurable: true,
+                get: () => Shell.AppState.RUNNING,
+            });
+            app.activate = () => {
+                const window = this._niriWindowForApp(app);
+                if (window)
+                    this._focusNiriWindow(window, false);
+            };
+            app.request_quit = () => {
+                const windows = this._niriWindowsForApp(app);
+                const niriBin = GLib.getenv('NIRI_PANEL_NIRI_BIN') || 'niri';
+                for (const window of windows) {
+                    spawnHostCommand([niriBin, 'msg', 'action', 'close-window',
+                        '--id', String(window.id)]);
+                }
+                return windows.length > 0;
+            };
+            app.get_windows = () => this._niriWindowsForApp(app)
+                .map(window => this._createNiriWindowProxy(window));
+
+            this._niriAppOverrides.set(id, {app});
+            app.notify('state');
+        }
+
+        for (const entry of this._niriAppOverrides.values())
+            entry.app.emit('windows-changed');
+
+        this._niriRunningApps = next;
+        if (this._dash)
+            this._dash._queueRedisplay();
+    }
+
+    _clearNiriApps() {
+        for (const entry of this._niriAppOverrides.values()) {
+            this._restoreNiriApp(entry.app);
+            entry.app.notify('state');
+        }
+        this._niriAppOverrides.clear();
+        this._niriRunningApps = new Map();
+        this._niriWindows = new Map();
+        this._niriAppCache = new Map();
+        this._unresolvedNiriAppIds = new Set();
+    }
+
+    _hookDashItem(item) {
+        const icon = item?.child?._delegate;
+        if (!icon || typeof icon.activate !== 'function' ||
+            icon._niriActivateHooked)
+            return;
+
+        icon._niriActivateHooked = true;
+        const original = icon.activate.bind(icon);
+        icon.activate = (...args) => {
+            original(...args);
+            if (!this._dashVisible)
+                return;
+            this._hideDash();
+            const niriBin = GLib.getenv('NIRI_PANEL_NIRI_BIN') || 'niri';
+            spawnHostCommand([niriBin, 'msg', 'action', 'toggle-overview']);
+        };
+    }
+
+    _dashMonitor() {
+        const layoutManager = Main.layoutManager;
+        let focused = this._niriFocusedId !== null
+            ? this._niriWorkspaces.find(w => w.id === this._niriFocusedId)
+            : null;
+        if (!focused)
+            focused = this._niriWorkspaces.find(w => w.is_focused);
+        const outputName = focused?.output;
+        if (outputName) {
+            const entry = this._panels.find(e => e.output?.name === outputName);
+            if (entry?.monitor)
+                return entry.monitor;
+        }
+        const primary = this._panels.find(e =>
+            e.monitor?.index === layoutManager.primaryIndex);
+        return primary?.monitor ?? layoutManager.primaryMonitor;
+    }
+
+    _layoutDash(monitor) {
+        if (!this._dash || !this._dashBox || !monitor)
+            return;
+
+        const maxHeight = Math.max(1, Math.round(monitor.height * 0.16));
+        this._dash.setMaxSize(monitor.width, maxHeight);
+        const [, preferredHeight] = this._dash.get_preferred_height(monitor.width);
+        const height = Math.max(1, Math.min(Math.round(preferredHeight), maxHeight));
+        this._dashBox.set_position(monitor.x,
+            monitor.y + monitor.height - height);
+        this._dashBox.set_size(monitor.width, height);
+    }
+
+    _showDash() {
+        if (!this._dash || !this._dashBox || this._dashVisible)
+            return;
+
+        this._dashVisible = true;
+        this._dashBox.show();
+        this._layoutDash(this._dashMonitor());
+        this._updateInputRects();
+    }
+
+    _hideDash() {
+        if (!this._dashBox || !this._dashVisible)
+            return;
+
+        this._dashVisible = false;
+        this._closeDashMenus();
+        this._dashBox.hide();
+        this._updateInputRects();
+    }
+
+    _closeDashMenus() {
+        if (!this._dash?._box)
+            return;
+
+        for (const item of this._dash._box.get_children()) {
+            const icon = item.child?._delegate;
+            if (icon?._menu?.isOpen)
+                icon._menu.close({animate: false});
+        }
+    }
+
+    _dashInputRect() {
+        if (!this._dashVisible || !this._dashBox || !this._dash)
+            return null;
+
+        const actor = this._dash._dashContainer ?? this._dash._box;
+        if (!actor)
+            return null;
+
+        const width = Math.round(actor.width);
+        const height = Math.round(actor.height);
+        const boxWidth = Math.round(this._dashBox.width);
+        const boxHeight = Math.round(this._dashBox.height);
+        if (width <= 0 || height <= 0 || boxWidth <= 0 || boxHeight <= 0)
+            return null;
+
+        return [
+            Math.round(this._dashBox.x + (boxWidth - width) / 2),
+            Math.round(this._dashBox.y + (boxHeight - height) / 2),
+            width,
+            height,
+        ];
+    }
+
+    _destroyDash() {
+        for (const [obj, id] of this._dashSignalIds) {
+            try {
+                obj.disconnect(id);
+            } catch {
+                // Actor may already be destroyed.
+            }
+        }
+        this._dashSignalIds = [];
+
+        if (this._dashBox) {
+            try {
+                Main.layoutManager.removeChrome(this._dashBox);
+                this._dashBox.destroy();
+            } catch {
+                // Actor may already be destroyed.
+            }
+            this._dashBox = null;
+        }
+        this._dash = null;
+        this._dashVisible = false;
+    }
+
+    _updateInputRects() {
+        const rects = [];
+        if (this._bannerRect)
+            rects.push(this._bannerRect);
+
+        if (this._dashVisible) {
+            const dashRect = this._dashInputRect();
+            if (dashRect)
+                rects.push(dashRect);
+        }
+
+        const key = rects.map(r => r.join(',')).join(';');
+        if (key === this._inputRectsKey)
+            return;
+
+        this._inputRectsKey = key;
+        Niri.set_input_rects(new GLib.Variant('a(iiii)', rects));
     }
 
     _setupWorkspaceScroll() {
@@ -699,15 +1142,8 @@ export default class NiriPanelExtension extends Extension {
     }
 
     _setNotificationInputRect(rect) {
-        const key = rect ? rect.join(',') : '0,0,0,0';
-        if (this._bannerRectKey === key)
-            return;
-
-        this._bannerRectKey = key;
-        if (rect)
-            Niri.set_input_rect(rect[0], rect[1], rect[2], rect[3]);
-        else
-            Niri.set_input_rect(0, 0, 0, 0);
+        this._bannerRect = rect;
+        this._updateInputRects();
     }
 
     _updateNotificationInput() {
@@ -859,14 +1295,32 @@ export default class NiriPanelExtension extends Extension {
             if (focused)
                 this._niriFocusedId = id;
             this._applyNiriWorkspaces();
+        } else if (event.WindowsChanged) {
+            this._niriWindows = new Map();
+            for (const window of event.WindowsChanged.windows ?? [])
+                this._niriWindows.set(window.id, window);
+            this._syncNiriApps();
+        } else if (event.WindowOpenedOrChanged) {
+            const window = event.WindowOpenedOrChanged.window;
+            if (window)
+                this._niriWindows.set(window.id, window);
+            this._syncNiriApps();
+        } else if (event.WindowClosed) {
+            this._niriWindows.delete(event.WindowClosed.id);
+            this._syncNiriApps();
         } else if (event.WindowFocusChanged) {
             const id = event.WindowFocusChanged.id;
+            for (const window of this._niriWindows.values())
+                window.is_focused = window.id === id;
             if (id !== null && id !== undefined)
                 this._closeActiveMenus();
         } else if (event.OverviewOpenedOrClosed) {
             if (event.OverviewOpenedOrClosed.is_open) {
                 this._closeActiveMenus();
                 Niri.clear_keyboard_focus();
+                this._showDash();
+            } else {
+                this._hideDash();
             }
         }
     }
@@ -997,11 +1451,13 @@ export default class NiriPanelExtension extends Extension {
 
         this._hideShellBackground();
         this._applyNiriWorkspaces();
+        this._inputRectsKey = null;
         try {
             Niri.start(global.stage, Main.panel, this._buildOutputSpec());
         } catch (e) {
             logError(e, 'niri-panel: failed to start presenter');
         }
+        this._updateInputRects();
     }
 
     disable() {
@@ -1036,6 +1492,7 @@ export default class NiriPanelExtension extends Extension {
         }
         this._niriWorkspaces = [];
         this._niriFocusedId = null;
+        this._clearNiriApps();
 
         if (this._systemActions) {
             this._systemActions._updateLockScreen =
@@ -1070,6 +1527,7 @@ export default class NiriPanelExtension extends Extension {
         this._messageTray = null;
         this._bannerBin = null;
         this._setNotificationInputRect(null);
+        this._hideDash();
 
         if (this._volumeRetryId) {
             GLib.source_remove(this._volumeRetryId);
@@ -1159,6 +1617,8 @@ export default class NiriPanelExtension extends Extension {
         }
         this._extraPanels = [];
         this._panels = [];
+        this._destroyDash();
+        this._inputRectsKey = null;
 
         for (const actor of this._hidden) {
             try {

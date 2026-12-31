@@ -11,7 +11,8 @@ buffer scale; host session-bus integration via filtered xdg-dbus-proxy enables
 calendar/weather/clocks/dconf and Settings launches; GNOME notifications enabled
 with clickable banner input regions; multi-output panels presented on all detected
 Niri outputs; output hotplug/resolution/scale changes automatically restart the headless
-shell).
+shell; GNOME's overview Dash is shown at the bottom while Niri's overview is open,
+including running apps tracked from Niri's window list).
 
 Target: GNOME Shell **51.2**, used as a git submodule and kept **unmodified**, with our code
 outside it wherever possible. First deliverable is intentionally very small: show the panel

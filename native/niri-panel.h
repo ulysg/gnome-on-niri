@@ -11,10 +11,7 @@ gboolean niri_start (GObject     *stage,
 
 void niri_stop (void);
 
-void niri_set_input_rect (gint x,
-                          gint y,
-                          gint width,
-                          gint height);
+void niri_set_input_rects (GVariant *rects);
 
 void niri_clear_keyboard_focus (void);
 

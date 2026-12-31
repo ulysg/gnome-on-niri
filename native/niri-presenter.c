@@ -58,10 +58,7 @@ struct _Presenter
   gboolean keyboard_clearing;
   guint keyboard_reenable_id;
 
-  gint input_rect_x;
-  gint input_rect_y;
-  gint input_rect_width;
-  gint input_rect_height;
+  GArray *input_rects;
 };
 
 typedef struct
@@ -504,30 +501,36 @@ on_stage_after_paint (ClutterStage     *stage,
 }
 
 static void
-update_input_rect (Presenter *p)
+update_input_rects (Presenter *p)
 {
-  guint i;
+  guint i, j;
 
   for (i = 0; i < p->outputs->len; i++) {
     PresenterOutput *o = g_ptr_array_index (p->outputs, i);
+    GArray *local = g_array_new (FALSE, FALSE, sizeof (gint));
 
-    if (p->input_rect_width > 0 && p->input_rect_height > 0) {
-      gint x1 = MAX (p->input_rect_x, o->x);
-      gint y1 = MAX (p->input_rect_y, o->y);
-      gint x2 = MIN (p->input_rect_x + p->input_rect_width,
-                     o->x + o->width);
-      gint y2 = MIN (p->input_rect_y + p->input_rect_height,
-                     o->y + o->height);
+    for (j = 0; j < p->input_rects->len; j++) {
+      MtkRectangle *rect = &g_array_index (p->input_rects, MtkRectangle, j);
+      gint x1 = MAX (rect->x, o->x);
+      gint y1 = MAX (rect->y, o->y);
+      gint x2 = MIN (rect->x + rect->width, o->x + o->width);
+      gint y2 = MIN (rect->y + rect->height, o->y + o->height);
+      gint coords[4];
 
-      if (x2 > x1 && y2 > y1) {
-        niri_wayland_set_input_rect (o->wayland,
-                                     x1 - o->x, y1 - o->y,
-                                     x2 - x1, y2 - y1);
+      if (x2 <= x1 || y2 <= y1)
         continue;
-      }
+
+      coords[0] = x1 - o->x;
+      coords[1] = y1 - o->y;
+      coords[2] = x2 - x1;
+      coords[3] = y2 - y1;
+      g_array_append_vals (local, coords, 4);
     }
 
-    niri_wayland_set_input_rect (o->wayland, 0, 0, 0, 0);
+    niri_wayland_set_input_rects (o->wayland,
+                                  (const gint *) local->data,
+                                  local->len / 4);
+    g_array_free (local, TRUE);
   }
 }
 
@@ -883,6 +886,7 @@ niri_start (GObject     *stage,
   p->stage_height = stage_height;
   p->panel_height = capture_height;
   p->outputs = g_ptr_array_new ();
+  p->input_rects = g_array_new (FALSE, FALSE, sizeof (MtkRectangle));
   presenter = p;
 
   /* Headless Mutter skips initial pointer positioning, leaving it at (0,0). */
@@ -1035,23 +1039,35 @@ niri_stop (void)
     presenter_output_free (o);
   }
   g_ptr_array_free (p->outputs, TRUE);
+  g_array_free (p->input_rects, TRUE);
   g_free (p);
 }
 
 void
-niri_set_input_rect (gint x,
-                     gint y,
-                     gint width,
-                     gint height)
+niri_set_input_rects (GVariant *rects)
 {
+  GVariantIter iter;
+  gint32 x, y, width, height;
+
   if (!presenter)
     return;
 
-  presenter->input_rect_x = x;
-  presenter->input_rect_y = y;
-  presenter->input_rect_width = MAX (0, width);
-  presenter->input_rect_height = MAX (0, height);
-  update_input_rect (presenter);
+  g_array_set_size (presenter->input_rects, 0);
+  if (rects && g_variant_is_of_type (rects, G_VARIANT_TYPE ("a(iiii)"))) {
+    g_variant_iter_init (&iter, rects);
+    while (g_variant_iter_next (&iter, "(iiii)", &x, &y, &width, &height)) {
+      MtkRectangle rect;
+
+      if (width <= 0 || height <= 0)
+        continue;
+      rect.x = x;
+      rect.y = y;
+      rect.width = width;
+      rect.height = height;
+      g_array_append_val (presenter->input_rects, rect);
+    }
+  }
+  update_input_rects (presenter);
 }
 
 void

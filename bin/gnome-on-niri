@@ -52,6 +52,14 @@ fi
 if [[ -n "$DATA_DIR" ]]; then
     export XDG_DATA_DIRS="$DATA_DIR:$PREFIX/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 fi
+for flatpak_data in \
+    "${XDG_DATA_HOME:-${HOME:-}/.local/share}/flatpak/exports/share" \
+    /var/lib/flatpak/exports/share; do
+    if [[ -d "$flatpak_data" &&
+          ":${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:" != *":$flatpak_data:"* ]]; then
+        export XDG_DATA_DIRS="$flatpak_data:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    fi
+done
 
 HOST_WAYLAND_DISPLAY="${NIRI_PANEL_WAYLAND_DISPLAY:-${WAYLAND_DISPLAY:-wayland-1}}"
 export NIRI_PANEL_WAYLAND_DISPLAY="$HOST_WAYLAND_DISPLAY"
@@ -406,6 +414,7 @@ if command -v xdg-dbus-proxy >/dev/null 2>&1; then
         --talk=org.freedesktop.impl.portal.* \
         --talk=org.freedesktop.portal.* \
         --talk=org.freedesktop.systemd1 \
+        --talk=org.gnome.* \
         --talk=org.gnome.Calendar \
         --talk=org.gnome.Evolution \
         --talk=org.gnome.Settings \

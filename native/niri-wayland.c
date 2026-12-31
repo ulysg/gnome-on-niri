@@ -35,6 +35,14 @@ typedef struct
   gchar *name;
 } NiriOutput;
 
+typedef struct
+{
+  gint x;
+  gint y;
+  gint width;
+  gint height;
+} NiriInputRect;
+
 struct _NiriWayland
 {
   struct wl_display *display;
@@ -76,10 +84,7 @@ struct _NiriWayland
 
   guint panel_height;
   gboolean input_full;
-  gint input_rect_x;
-  gint input_rect_y;
-  gint input_rect_width;
-  gint input_rect_height;
+  GArray *input_rects;
 
   struct wl_seat *seat;
   struct wl_pointer *pointer;
@@ -1297,10 +1302,9 @@ apply_input_region (NiriWayland *self)
   } else {
     wl_region_add (region, 0, 0,
                    (gint32) self->width, (gint32) self->panel_height);
-    if (self->input_rect_width > 0 && self->input_rect_height > 0) {
-      wl_region_add (region,
-                     self->input_rect_x, self->input_rect_y,
-                     self->input_rect_width, self->input_rect_height);
+    for (guint i = 0; self->input_rects && i < self->input_rects->len; i++) {
+      NiriInputRect *rect = &g_array_index (self->input_rects, NiriInputRect, i);
+      wl_region_add (region, rect->x, rect->y, rect->width, rect->height);
     }
   }
 
@@ -1352,34 +1356,36 @@ niri_wayland_set_keyboard_on_demand (NiriWayland *self,
 }
 
 void
-niri_wayland_set_input_rect (NiriWayland *self,
-                             gint         x,
-                             gint         y,
-                             gint         width,
-                             gint         height)
+niri_wayland_set_input_rects (NiriWayland *self,
+                              const gint  *rects,
+                              guint        n_rects)
 {
   if (!self)
     return;
 
-  if (width < 0)
-    width = 0;
-  if (height < 0)
-    height = 0;
-  x = CLAMP (x, 0, (gint) self->width);
-  y = CLAMP (y, 0, (gint) self->height);
-  width = MIN (width, (gint) self->width - x);
-  height = MIN (height, (gint) self->height - y);
+  if (!self->input_rects)
+    self->input_rects = g_array_new (FALSE, FALSE, sizeof (NiriInputRect));
+  g_array_set_size (self->input_rects, 0);
 
-  if (self->input_rect_x == x &&
-      self->input_rect_y == y &&
-      self->input_rect_width == width &&
-      self->input_rect_height == height)
-    return;
+  for (guint i = 0; i < n_rects && rects; i++) {
+    NiriInputRect rect;
+    gint x = rects[i * 4];
+    gint y = rects[i * 4 + 1];
+    gint width = rects[i * 4 + 2];
+    gint height = rects[i * 4 + 3];
 
-  self->input_rect_x = x;
-  self->input_rect_y = y;
-  self->input_rect_width = width;
-  self->input_rect_height = height;
+    if (width <= 0 || height <= 0)
+      continue;
+    x = CLAMP (x, 0, (gint) self->width);
+    y = CLAMP (y, 0, (gint) self->height);
+    width = MIN (width, (gint) self->width - x);
+    height = MIN (height, (gint) self->height - y);
+    if (width <= 0 || height <= 0)
+      continue;
+
+    rect = (NiriInputRect) { x, y, width, height };
+    g_array_append_val (self->input_rects, rect);
+  }
 
   if (!self->input_full)
     apply_input_region (self);
@@ -1390,6 +1396,9 @@ niri_wayland_free (NiriWayland *self)
 {
   if (!self)
     return;
+
+  if (self->input_rects)
+    g_array_free (self->input_rects, TRUE);
 
   if (self->source_id) {
     g_source_remove (self->source_id);
