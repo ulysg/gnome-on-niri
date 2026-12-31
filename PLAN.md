@@ -9,7 +9,9 @@ uses Clutter redraw clips instead of full-stage captures; launcher auto-detects 
 Niri output logical size/scale and renders at an integer scale factor with Wayland
 buffer scale; host session-bus integration via filtered xdg-dbus-proxy enables
 calendar/weather/clocks/dconf and Settings launches; GNOME notifications enabled
-with clickable banner input regions).
+with clickable banner input regions; multi-output panels presented on all detected
+Niri outputs; output hotplug/resolution/scale changes automatically restart the headless
+shell).
 
 Target: GNOME Shell **51.2**, used as a git submodule and kept **unmodified**, with our code
 outside it wherever possible. First deliverable is intentionally very small: show the panel

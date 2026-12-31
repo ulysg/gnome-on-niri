@@ -28,9 +28,9 @@ Key architecture:
   (keyboard keysyms are translated from the host XKB keymap), and input region /
   keyboard interactivity switches between panel-only/no keyboard focus normally and
   full-surface/exclusive only while modal/menu grabs are active. Activities workspace
-  dots are synced to Niri workspaces. The launcher auto-detects the focused Niri
-  output (logical size, host scale, output name) and runs the headless shell at an
-  integer render scale >= the host scale.
+  dots are synced to Niri workspaces per output. The launcher auto-detects all
+  Niri outputs (logical size, host scale, output name) and runs the headless shell
+  with one virtual monitor per output at an integer render scale >= the host scale.
 - GNOME Shell runs headless:
   `gnome-shell --headless --no-x11 --wayland --wayland-display=... --virtual-monitor WxH@60 --mode=niri-panel`.
 - The addon connects to the **host** Niri Wayland display via

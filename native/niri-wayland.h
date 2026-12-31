@@ -27,6 +27,7 @@ NiriWayland *niri_wayland_new (const gchar  *display_name,
                                GError      **error);
 
 gboolean niri_wayland_present (NiriWayland        *self,
+                               const gchar        *output_name,
                                guint               width,
                                guint               height,
                                guint               exclusive_height,

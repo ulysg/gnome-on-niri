@@ -4,6 +4,7 @@ import GLib from 'gi://GLib';
 import Niri from 'gi://Niri';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as Panel from 'resource:///org/gnome/shell/ui/panel.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as SystemActions from 'resource:///org/gnome/shell/misc/systemActions.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -181,7 +182,13 @@ export default class NiriPanelExtension extends Extension {
         this._originalOverviewToggle = null;
         this._originalUpdateHotCorners = null;
         this._originalCheckHoveredMenu = null;
-        this._activitiesScrollId = 0;
+        this._activitiesScrollIds = [];
+        this._panels = [];
+        this._extraPanels = [];
+        this._keyboardIndicators = [];
+        this._originalCloseQuickSettings = null;
+        this._originalCloseCalendar = null;
+        this._outputs = this._parsePanelOutputs();
         this._workspaceScrollLocked = false;
         this._workspaceScrollCooldownId = 0;
         this._workspaceScrollAccum = 0;
@@ -193,6 +200,7 @@ export default class NiriPanelExtension extends Extension {
         this._setupOverview();
         this._disableHotCorners();
         this._disableMenuHoverSwitch();
+        this._setupPanels();
         this._setupWorkspaceScroll();
         this._started = false;
         this._hidden = [];
@@ -203,7 +211,6 @@ export default class NiriPanelExtension extends Extension {
         this._niriCancellable = null;
         this._niriWorkspaces = [];
         this._niriFocusedId = null;
-        this._workspaceStateInitialized = false;
 
         this._hideShellBackground();
         this._startNiriWorkspaceWatcher();
@@ -322,12 +329,139 @@ export default class NiriPanelExtension extends Extension {
         proto._checkHoveredMenu = () => {};
     }
 
+    _parsePanelOutputs() {
+        const raw = GLib.getenv('NIRI_PANEL_OUTPUTS') ?? '';
+        const outputs = [];
+        for (const line of raw.split('\n')) {
+            if (!line)
+                continue;
+            const [name, width, height, renderScale, hostScale] =
+                line.split(';');
+            const w = Number(width);
+            const h = Number(height);
+            const rs = Number(renderScale);
+            const hs = Number(hostScale);
+            if (!Number.isFinite(w) || !Number.isFinite(h) ||
+                !Number.isFinite(rs) || !Number.isFinite(hs))
+                continue;
+            outputs.push({
+                name: name ?? '',
+                width: w,
+                height: h,
+                renderScale: Math.max(1, Math.round(rs)),
+                hostScale: hs,
+            });
+        }
+        return outputs;
+    }
+
+    _outputForMonitor(monitor) {
+        if (this._outputs.length === 0 || !monitor)
+            return null;
+
+        const monitorManager = global.backend.get_monitor_manager();
+        for (const logicalMonitor of monitorManager.get_logical_monitors()) {
+            if (logicalMonitor.get_number() !== monitor.index)
+                continue;
+            for (const metaMonitor of logicalMonitor.get_monitors()) {
+                const serial = metaMonitor.get_serial();
+                if (!serial || !/^0x[0-9a-f]+$/i.test(serial))
+                    continue;
+                const index = parseInt(serial, 16);
+                if (this._outputs[index])
+                    return this._outputs[index];
+            }
+        }
+
+        return this._outputs.find(o =>
+            o.width === monitor.width && o.height === monitor.height) ??
+            this._outputs[monitor.index] ??
+            this._outputs[0];
+    }
+
+    _setupPanels() {
+        const layoutManager = Main.layoutManager;
+        const monitors = layoutManager.monitors;
+
+        this._panels = [];
+        this._extraPanels = [];
+        this._keyboardIndicators = [];
+
+        for (const monitor of monitors) {
+            const isPrimary = monitor.index === layoutManager.primaryIndex;
+            let panel = isPrimary ? Main.panel : null;
+
+            if (!panel) {
+                panel = new Panel.Panel();
+                layoutManager.panelBox.remove_child(panel);
+                layoutManager.addChrome(panel, {
+                    affectsStruts: false,
+                    trackFullscreen: false,
+                });
+                panel.set_position(monitor.x, monitor.y);
+                panel.set_size(monitor.width, -1);
+                this._extraPanels.push(panel);
+            }
+
+            const indicator = panel.statusArea.keyboard ?? null;
+            if (indicator) {
+                indicator.hide();
+                this._keyboardIndicators.push(indicator);
+            }
+
+            this._panels.push({
+                panel,
+                monitor,
+                output: this._outputForMonitor(monitor),
+                workspaceInitialized: false,
+            });
+        }
+
+        if (this._panels.length === 0) {
+            const panel = Main.panel;
+            const indicator = panel.statusArea.keyboard ?? null;
+            if (indicator) {
+                indicator.hide();
+                this._keyboardIndicators.push(indicator);
+            }
+            this._panels.push({
+                panel,
+                monitor: layoutManager.primaryMonitor,
+                output: this._outputs[0] ?? null,
+                workspaceInitialized: false,
+            });
+        }
+
+        this._originalCloseQuickSettings = Main.panel.closeQuickSettings;
+        this._originalCloseCalendar = Main.panel.closeCalendar;
+        Main.panel.closeQuickSettings = () => {
+            for (const entry of this._panels) {
+                if (entry.panel === Main.panel)
+                    this._originalCloseQuickSettings.call(entry.panel);
+                else
+                    entry.panel.closeQuickSettings();
+            }
+        };
+        Main.panel.closeCalendar = () => {
+            for (const entry of this._panels) {
+                if (entry.panel === Main.panel)
+                    this._originalCloseCalendar.call(entry.panel);
+                else
+                    entry.panel.closeCalendar();
+            }
+        };
+    }
+
     _setupWorkspaceScroll() {
-        const activities = Main.panel.statusArea.activities;
-        if (!activities)
-            return;
-        this._activitiesScrollId = activities.connect('scroll-event',
-            (_actor, event) => this._handleWorkspaceScroll(event));
+        this._activitiesScrollIds = [];
+        for (const entry of this._panels) {
+            const activities = entry.panel.statusArea.activities;
+            if (!activities)
+                continue;
+            const id = activities.connect('scroll-event',
+                (_actor, event) => this._handleWorkspaceScroll(event));
+            this._activitiesScrollIds.push([activities, id]);
+        }
     }
 
     _handleWorkspaceScroll(event) {
@@ -369,6 +503,11 @@ export default class NiriPanelExtension extends Extension {
         const niriBin = GLib.getenv('NIRI_PANEL_NIRI_BIN') || 'niri';
         spawnHostCommand([niriBin, 'msg', 'action', action]);
         return Clutter.EVENT_STOP;
+    }
+
+    _closeActiveMenus() {
+        for (const entry of this._panels)
+            entry.panel?.menuManager?.activeMenu?.close();
     }
 
     _setupVolumeOSD() {
@@ -650,7 +789,8 @@ export default class NiriPanelExtension extends Extension {
             this._niriProc = launcher.spawnv([niriBin, 'msg', '--json', 'event-stream']);
         } catch (e) {
             logError(e, 'niri-panel: failed to start niri workspace watcher');
-            this._updateWorkspaceIndicator(1, 0);
+            for (const entry of this._panels)
+                this._updateWorkspaceIndicator(entry, 1, 0);
             return;
         }
 
@@ -706,27 +846,33 @@ export default class NiriPanelExtension extends Extension {
                 this._niriWorkspaces.find(w => w.is_focused)?.id ?? null;
             this._applyNiriWorkspaces();
         } else if (event.WorkspaceActivated) {
-            if (event.WorkspaceActivated.focused) {
-                const id = event.WorkspaceActivated.id;
-                this._niriFocusedId = id;
-                for (const workspace of this._niriWorkspaces)
-                    workspace.is_focused = workspace.id === id;
+            const {id, focused} = event.WorkspaceActivated;
+            const workspace = this._niriWorkspaces.find(w => w.id === id);
+            if (workspace) {
+                for (const other of this._niriWorkspaces) {
+                    if (other.output === workspace.output)
+                        other.is_active = other.id === id;
+                    if (focused)
+                        other.is_focused = other.id === id;
+                }
             }
+            if (focused)
+                this._niriFocusedId = id;
             this._applyNiriWorkspaces();
         } else if (event.WindowFocusChanged) {
             const id = event.WindowFocusChanged.id;
             if (id !== null && id !== undefined)
-                Main.panel?.menuManager?.activeMenu?.close();
+                this._closeActiveMenus();
         } else if (event.OverviewOpenedOrClosed) {
             if (event.OverviewOpenedOrClosed.is_open) {
-                Main.panel?.menuManager?.activeMenu?.close();
+                this._closeActiveMenus();
                 Niri.clear_keyboard_focus();
             }
         }
     }
 
-    _findWorkspaceIndicators() {
-        const activities = Main.panel.statusArea.activities;
+    _findWorkspaceIndicators(panel) {
+        const activities = panel.statusArea.activities;
         if (!activities)
             return null;
 
@@ -743,8 +889,8 @@ export default class NiriPanelExtension extends Extension {
         return null;
     }
 
-    _updateWorkspaceIndicator(count, activeIndex) {
-        const indicator = this._findWorkspaceIndicators();
+    _updateWorkspaceIndicator(entry, count, activeIndex) {
+        const indicator = this._findWorkspaceIndicators(entry.panel);
         if (!indicator?._workspacesAdjustment)
             return;
 
@@ -752,9 +898,9 @@ export default class NiriPanelExtension extends Extension {
         if (adjustment.upper !== count)
             adjustment.upper = count;
 
-        if (!this._workspaceStateInitialized) {
+        if (!entry.workspaceInitialized) {
             adjustment.value = activeIndex;
-            this._workspaceStateInitialized = true;
+            entry.workspaceInitialized = true;
             return;
         }
 
@@ -771,33 +917,77 @@ export default class NiriPanelExtension extends Extension {
         if (this._niriWorkspaces.length === 0)
             return;
 
-        let focused = this._niriFocusedId !== null
-            ? this._niriWorkspaces.find(w => w.id === this._niriFocusedId)
-            : null;
-        if (!focused)
-            focused = this._niriWorkspaces.find(w => w.is_focused);
+        for (const entry of this._panels) {
+            const outputName = entry.output?.name ?? '';
+            let workspaces = this._niriWorkspaces;
 
-        const output = focused?.output ?? this._niriWorkspaces[0].output;
-        let workspaces = this._niriWorkspaces;
-        if (output)
-            workspaces = workspaces.filter(w => w.output === output);
-        if (workspaces.length === 0)
-            workspaces = this._niriWorkspaces;
+            if (outputName) {
+                workspaces = workspaces.filter(w => w.output === outputName);
+                if (workspaces.length === 0)
+                    continue;
+            } else {
+                let focused = this._niriFocusedId !== null
+                    ? this._niriWorkspaces.find(w =>
+                        w.id === this._niriFocusedId)
+                    : null;
+                if (!focused)
+                    focused = this._niriWorkspaces.find(w => w.is_focused);
 
-        workspaces = [...workspaces].sort((a, b) =>
-            (a.idx ?? 0) - (b.idx ?? 0) || a.id - b.id);
+                const output = focused?.output ??
+                    this._niriWorkspaces[0].output;
+                if (output)
+                    workspaces = workspaces.filter(w => w.output === output);
+                if (workspaces.length === 0)
+                    workspaces = this._niriWorkspaces;
+            }
 
-        let activeIndex = this._niriFocusedId !== null
-            ? workspaces.findIndex(w => w.id === this._niriFocusedId)
-            : -1;
-        if (activeIndex < 0)
-            activeIndex = workspaces.findIndex(w => w.is_focused);
-        if (activeIndex < 0)
-            activeIndex = workspaces.findIndex(w => w.is_active);
-        if (activeIndex < 0)
-            activeIndex = 0;
+            workspaces = [...workspaces].sort((a, b) =>
+                (a.idx ?? 0) - (b.idx ?? 0) || a.id - b.id);
 
-        this._updateWorkspaceIndicator(workspaces.length, activeIndex);
+            let activeIndex = -1;
+            if (outputName) {
+                activeIndex = workspaces.findIndex(w => w.is_active);
+                if (activeIndex < 0 && this._niriFocusedId !== null) {
+                    activeIndex = workspaces.findIndex(
+                        w => w.id === this._niriFocusedId);
+                }
+                if (activeIndex < 0)
+                    activeIndex = workspaces.findIndex(w => w.is_focused);
+            } else {
+                activeIndex = this._niriFocusedId !== null
+                    ? workspaces.findIndex(w =>
+                        w.id === this._niriFocusedId)
+                    : -1;
+                if (activeIndex < 0)
+                    activeIndex = workspaces.findIndex(w => w.is_focused);
+                if (activeIndex < 0)
+                    activeIndex = workspaces.findIndex(w => w.is_active);
+            }
+            if (activeIndex < 0)
+                activeIndex = 0;
+
+            this._updateWorkspaceIndicator(entry,
+                workspaces.length, activeIndex);
+        }
+    }
+
+    _buildOutputSpec() {
+        const parts = [];
+        for (const entry of this._panels) {
+            const output = entry.output;
+            const monitor = entry.monitor;
+            if (!output || !monitor)
+                continue;
+            parts.push([
+                output.name,
+                output.renderScale,
+                monitor.x,
+                monitor.y,
+                monitor.width,
+                monitor.height,
+            ].join(':'));
+        }
+        return parts.join(';');
     }
 
     _start() {
@@ -808,7 +998,7 @@ export default class NiriPanelExtension extends Extension {
         this._hideShellBackground();
         this._applyNiriWorkspaces();
         try {
-            Niri.start(global.stage, Main.panel);
+            Niri.start(global.stage, Main.panel, this._buildOutputSpec());
         } catch (e) {
             logError(e, 'niri-panel: failed to start presenter');
         }
@@ -846,7 +1036,6 @@ export default class NiriPanelExtension extends Extension {
         }
         this._niriWorkspaces = [];
         this._niriFocusedId = null;
-        this._workspaceStateInitialized = false;
 
         if (this._systemActions) {
             this._systemActions._updateLockScreen =
@@ -924,11 +1113,14 @@ export default class NiriPanelExtension extends Extension {
             this._originalCheckHoveredMenu = null;
         }
 
-        if (this._activitiesScrollId) {
-            Main.panel.statusArea.activities?.disconnect(
-                this._activitiesScrollId);
-            this._activitiesScrollId = 0;
+        for (const [activities, id] of this._activitiesScrollIds) {
+            try {
+                activities.disconnect(id);
+            } catch {
+                // Actor may already be destroyed.
+            }
         }
+        this._activitiesScrollIds = [];
         if (this._workspaceScrollCooldownId) {
             GLib.source_remove(this._workspaceScrollCooldownId);
             this._workspaceScrollCooldownId = 0;
@@ -937,6 +1129,36 @@ export default class NiriPanelExtension extends Extension {
         this._workspaceScrollAccum = 0;
 
         Niri.stop();
+
+        for (const indicator of this._keyboardIndicators) {
+            try {
+                indicator.show();
+            } catch {
+                // Actor may already be destroyed during shutdown.
+            }
+        }
+        this._keyboardIndicators = [];
+
+        if (this._originalCloseQuickSettings) {
+            Main.panel.closeQuickSettings =
+                this._originalCloseQuickSettings;
+            this._originalCloseQuickSettings = null;
+        }
+        if (this._originalCloseCalendar) {
+            Main.panel.closeCalendar = this._originalCloseCalendar;
+            this._originalCloseCalendar = null;
+        }
+
+        for (const panel of this._extraPanels) {
+            try {
+                Main.layoutManager.removeChrome(panel);
+                panel.destroy();
+            } catch {
+                // Actor may already be destroyed during shutdown.
+            }
+        }
+        this._extraPanels = [];
+        this._panels = [];
 
         for (const actor of this._hidden) {
             try {

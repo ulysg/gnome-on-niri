@@ -16,10 +16,11 @@ Presents the original GNOME Shell top bar as a Wayland layer-shell surface on
   active (so click-outside closes menus);
 - reserves the panel height with a separate transparent layer surface using
   `exclusive_zone`;
-- auto-detects the focused Niri output's logical size and scale from
-  `niri msg --json outputs` and renders the panel at an integer scale factor
-  (HiDPI and fractional host scales are supported by rendering at `ceil(scale)`
-  and using `wl_surface` buffer scale);
+- auto-detects every Niri output's logical size and scale from
+  `niri msg --json outputs` and presents a panel on each output at its own
+  integer render scale (HiDPI and fractional host scales are supported by
+  rendering at `ceil(scale)` and using `wl_surface` buffer scale; headless
+  monitors share the highest render scale);
 - shows GNOME's Activities workspace dots synced to Niri workspaces via
   `niri msg --json event-stream`; clicking Activities toggles the Niri overview
   via `niri msg action toggle-overview`, and scrolling on the Activities button
@@ -99,10 +100,11 @@ host Wayland display, host session bus, host GSettings configuration, and
 - Pointer and basic keyboard input work; IME/compose/dead-key and advanced
   keyboard features are not handled yet.
 - Live capture is throttled to ~30 Hz and uses Clutter redraw-clip damage
-  regions to capture only changed rectangles; the full SHM buffer is still
-  uploaded from a master image each commit.
-- Supports one top-anchored panel on the focused/detected output; full
-  multi-output panels and runtime output/scale changes require a restart.
+  regions to capture only changed rectangles; only damaged regions are copied
+  into the SHM buffers, though each output still keeps a full master image.
+- Presents one top-anchored panel on each Niri output; output hotplug,
+  resolution, and scale changes are detected and restart the headless shell
+  automatically (brief panel interruption).
 - Fractional host scales are rendered at the next integer scale factor and
   scaled by the compositor (supersampled rather than fractional-buffer-exact).
 - Exclusive-zone height is fixed to the initial panel height.

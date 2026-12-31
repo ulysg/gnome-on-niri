@@ -4,9 +4,10 @@
 
 G_BEGIN_DECLS
 
-gboolean niri_start (GObject  *stage,
-                     GObject  *panel,
-                     GError  **error);
+gboolean niri_start (GObject     *stage,
+                     GObject     *panel,
+                     const gchar *outputs,
+                     GError     **error);
 
 void niri_stop (void);
 

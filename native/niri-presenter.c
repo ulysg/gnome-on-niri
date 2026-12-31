@@ -8,24 +8,43 @@
 #include <mtk/mtk.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
+typedef struct _Presenter Presenter;
+
 typedef struct
 {
+  Presenter *presenter;
   NiriWayland *wayland;
-  ClutterStage *stage;
-  ClutterActor *panel;
-  ClutterVirtualInputDevice *pointer;
-  ClutterVirtualInputDevice *keyboard;
-
-  guint32 pressed_keys[32];
-  guint n_pressed_keys;
-  guint32 pressed_buttons[8];
-  guint n_pressed_buttons;
-
+  gchar *name;
+  gint x;
+  gint y;
+  gint width;
+  gint height;
+  gint render_scale;
+  gint panel_height;
   guint8 *master;
   gint master_stride;
   gboolean damage_valid;
   gboolean damage_full;
   MtkRectangle damage;
+  gboolean dirty;
+  gboolean pointer_inside;
+  gboolean keyboard_on_demand;
+  gboolean logged_update;
+  guint tick_count;
+} PresenterOutput;
+
+struct _Presenter
+{
+  ClutterStage *stage;
+  ClutterActor *panel;
+  ClutterVirtualInputDevice *pointer;
+  ClutterVirtualInputDevice *keyboard;
+  GPtrArray *outputs;
+
+  guint32 pressed_keys[32];
+  guint n_pressed_keys;
+  guint32 pressed_buttons[8];
+  guint n_pressed_buttons;
 
   guint tick_id;
   gulong after_paint_id;
@@ -34,34 +53,66 @@ typedef struct
   gint stage_width;
   gint stage_height;
   gint panel_height;
-  gint render_scale;
 
-  gboolean dirty;
   gboolean input_full;
-  gboolean pointer_inside;
-  gboolean keyboard_on_demand;
   gboolean keyboard_clearing;
   guint keyboard_reenable_id;
-  gboolean logged_update;
-  guint tick_count;
-} Presenter;
+
+  gint input_rect_x;
+  gint input_rect_y;
+  gint input_rect_width;
+  gint input_rect_height;
+};
+
+typedef struct
+{
+  gchar *name;
+  gint render_scale;
+  gint x;
+  gint y;
+  gint width;
+  gint height;
+} OutputSpec;
 
 static Presenter *presenter = NULL;
 
 static void
+output_spec_clear (OutputSpec *spec)
+{
+  g_free (spec->name);
+}
+
+static void
+presenter_output_free (PresenterOutput *output)
+{
+  if (!output)
+    return;
+
+  niri_wayland_free (output->wayland);
+  g_free (output->master);
+  g_free (output->name);
+  g_free (output);
+}
+
+static void
 update_keyboard_interactivity (Presenter *p)
 {
-  gboolean want;
+  guint i;
 
-  if (!p || !p->wayland)
+  if (!p || !p->outputs)
     return;
 
-  want = !p->keyboard_clearing && (p->input_full || p->pointer_inside);
-  if (want == p->keyboard_on_demand)
-    return;
+  for (i = 0; i < p->outputs->len; i++) {
+    PresenterOutput *o = g_ptr_array_index (p->outputs, i);
+    gboolean want;
 
-  p->keyboard_on_demand = want;
-  niri_wayland_set_keyboard_on_demand (p->wayland, want);
+    want = !p->keyboard_clearing && (p->input_full || o->pointer_inside);
+    if (want == o->keyboard_on_demand)
+      continue;
+
+    o->keyboard_on_demand = want;
+    niri_wayland_set_keyboard_on_demand (o->wayland, want);
+  }
 }
 
 static gboolean
@@ -86,6 +137,17 @@ clear_keyboard_focus (Presenter *p)
   p->keyboard_clearing = TRUE;
   update_keyboard_interactivity (p);
   p->keyboard_reenable_id = g_timeout_add (50, keyboard_reenable_cb, p);
+}
+
+static void
+mark_all_dirty (Presenter *p)
+{
+  guint i;
+
+  for (i = 0; i < p->outputs->len; i++) {
+    PresenterOutput *o = g_ptr_array_index (p->outputs, i);
+    o->dirty = TRUE;
+  }
 }
 
 static guint64
@@ -136,17 +198,18 @@ pointer_motion_cb (gpointer user_data,
                    gdouble  x,
                    gdouble  y)
 {
-  Presenter *p = user_data;
+  PresenterOutput *o = user_data;
+  Presenter *p = o->presenter;
 
   if (!p->pointer)
     return;
 
-  p->pointer_inside = TRUE;
+  o->pointer_inside = TRUE;
   update_keyboard_interactivity (p);
   clutter_virtual_input_device_notify_absolute_motion (p->pointer,
                                                        event_time_us (time),
-                                                       x, y);
-  p->dirty = TRUE;
+                                                       o->x + x, o->y + y);
+  o->dirty = TRUE;
 }
 
 static void
@@ -155,7 +218,8 @@ pointer_button_cb (gpointer user_data,
                    guint32  button,
                    gboolean pressed)
 {
-  Presenter *p = user_data;
+  PresenterOutput *o = user_data;
+  Presenter *p = o->presenter;
   guint i;
   gboolean known = FALSE;
 
@@ -185,7 +249,7 @@ pointer_button_cb (gpointer user_data,
     event_time_us (time),
     evdev_button_to_clutter (button),
     pressed ? CLUTTER_BUTTON_STATE_PRESSED : CLUTTER_BUTTON_STATE_RELEASED);
-  p->dirty = TRUE;
+  o->dirty = TRUE;
 }
 
 static void
@@ -194,7 +258,8 @@ pointer_axis_cb (gpointer user_data,
                  gboolean horizontal,
                  gdouble  value)
 {
-  Presenter *p = user_data;
+  PresenterOutput *o = user_data;
+  Presenter *p = o->presenter;
 
   if (!p->pointer)
     return;
@@ -206,7 +271,7 @@ pointer_axis_cb (gpointer user_data,
     horizontal ? 0.0 : value,
     CLUTTER_SCROLL_SOURCE_WHEEL,
     CLUTTER_SCROLL_FINISHED_NONE);
-  p->dirty = TRUE;
+  o->dirty = TRUE;
 }
 
 static void
@@ -229,13 +294,14 @@ park_pointer (ClutterVirtualInputDevice *pointer,
 static void
 pointer_leave_cb (gpointer user_data)
 {
-  Presenter *p = user_data;
+  PresenterOutput *o = user_data;
+  Presenter *p = o->presenter;
 
-  p->pointer_inside = FALSE;
+  o->pointer_inside = FALSE;
   update_keyboard_interactivity (p);
   release_pressed_buttons (p, 0);
   park_pointer (p->pointer, p->stage_width, p->stage_height);
-  p->dirty = TRUE;
+  o->dirty = TRUE;
 }
 
 static const NiriWaylandPointerCallbacks pointer_callbacks = {
@@ -286,7 +352,8 @@ keyboard_key_cb (gpointer user_data,
                  guint32  keyval,
                  gboolean pressed)
 {
-  Presenter *p = user_data;
+  PresenterOutput *o = user_data;
+  Presenter *p = o->presenter;
   guint i;
 
   if (!p->keyboard || is_level_modifier (keyval))
@@ -319,13 +386,14 @@ keyboard_key_cb (gpointer user_data,
       keyval, CLUTTER_KEY_STATE_RELEASED);
   }
 
-  p->dirty = TRUE;
+  mark_all_dirty (p);
 }
 
 static void
 keyboard_leave_cb (gpointer user_data)
 {
-  Presenter *p = user_data;
+  PresenterOutput *o = user_data;
+  Presenter *p = o->presenter;
 
   release_pressed_keys (p, 0);
   if (p->input_full && p->keyboard) {
@@ -334,13 +402,38 @@ keyboard_leave_cb (gpointer user_data)
     clutter_virtual_input_device_notify_keyval (
       p->keyboard, 0, XKB_KEY_Escape, CLUTTER_KEY_STATE_RELEASED);
   }
-  p->dirty = TRUE;
+  mark_all_dirty (p);
 }
 
 static const NiriWaylandKeyboardCallbacks keyboard_callbacks = {
   .key = keyboard_key_cb,
   .leave = keyboard_leave_cb,
 };
+
+static void
+merge_output_damage (PresenterOutput *o, MtkRectangle rect)
+{
+  if (o->damage_full)
+    return;
+
+  if (!o->damage_valid) {
+    o->damage = rect;
+    o->damage_valid = TRUE;
+    return;
+  }
+
+  {
+    gint x1 = MIN (o->damage.x, rect.x);
+    gint y1 = MIN (o->damage.y, rect.y);
+    gint x2 = MAX (o->damage.x + o->damage.width, rect.x + rect.width);
+    gint y2 = MAX (o->damage.y + o->damage.height, rect.y + rect.height);
+
+    o->damage.x = x1;
+    o->damage.y = y1;
+    o->damage.width = x2 - x1;
+    o->damage.height = y2 - y1;
+  }
+}
 
 static void
 on_stage_paint_view (ClutterStage     *stage,
@@ -351,16 +444,18 @@ on_stage_paint_view (ClutterStage     *stage,
 {
   Presenter *p = user_data;
   MtkRectangle rect;
+  guint i;
 
   (void) stage;
   (void) view;
   (void) frame;
 
-  if (p->damage_full)
-    return;
-
   if (!redraw_clip) {
-    p->damage_full = TRUE;
+    for (i = 0; i < p->outputs->len; i++) {
+      PresenterOutput *o = g_ptr_array_index (p->outputs, i);
+      o->damage_full = TRUE;
+      o->damage_valid = FALSE;
+    }
     return;
   }
 
@@ -374,18 +469,22 @@ on_stage_paint_view (ClutterStage     *stage,
   if (rect.width <= 0 || rect.height <= 0)
     return;
 
-  if (!p->damage_valid) {
-    p->damage = rect;
-    p->damage_valid = TRUE;
-  } else {
-    gint x1 = MIN (p->damage.x, rect.x);
-    gint y1 = MIN (p->damage.y, rect.y);
-    gint x2 = MAX (p->damage.x + p->damage.width, rect.x + rect.width);
-    gint y2 = MAX (p->damage.y + p->damage.height, rect.y + rect.height);
-    p->damage.x = x1;
-    p->damage.y = y1;
-    p->damage.width = x2 - x1;
-    p->damage.height = y2 - y1;
+  for (i = 0; i < p->outputs->len; i++) {
+    PresenterOutput *o = g_ptr_array_index (p->outputs, i);
+    MtkRectangle local;
+    gint x1 = MAX (rect.x, o->x);
+    gint y1 = MAX (rect.y, o->y);
+    gint x2 = MIN (rect.x + rect.width, o->x + o->width);
+    gint y2 = MIN (rect.y + rect.height, o->y + o->height);
+
+    if (x2 <= x1 || y2 <= y1)
+      continue;
+
+    local.x = x1 - o->x;
+    local.y = y1 - o->y;
+    local.width = x2 - x1;
+    local.height = y2 - y1;
+    merge_output_damage (o, local);
   }
 }
 
@@ -401,7 +500,35 @@ on_stage_after_paint (ClutterStage     *stage,
   (void) view;
   (void) frame;
 
-  p->dirty = TRUE;
+  mark_all_dirty (p);
+}
+
+static void
+update_input_rect (Presenter *p)
+{
+  guint i;
+
+  for (i = 0; i < p->outputs->len; i++) {
+    PresenterOutput *o = g_ptr_array_index (p->outputs, i);
+
+    if (p->input_rect_width > 0 && p->input_rect_height > 0) {
+      gint x1 = MAX (p->input_rect_x, o->x);
+      gint y1 = MAX (p->input_rect_y, o->y);
+      gint x2 = MIN (p->input_rect_x + p->input_rect_width,
+                     o->x + o->width);
+      gint y2 = MIN (p->input_rect_y + p->input_rect_height,
+                     o->y + o->height);
+
+      if (x2 > x1 && y2 > y1) {
+        niri_wayland_set_input_rect (o->wayland,
+                                     x1 - o->x, y1 - o->y,
+                                     x2 - x1, y2 - y1);
+        continue;
+      }
+    }
+
+    niri_wayland_set_input_rect (o->wayland, 0, 0, 0, 0);
+  }
 }
 
 static gboolean
@@ -409,23 +536,28 @@ tick_cb (gpointer user_data)
 {
   Presenter *p = user_data;
   gboolean modal;
-  GError *error = NULL;
-
-  if (++p->tick_count >= 33) {
-    p->tick_count = 0;
-    p->dirty = TRUE;
-  }
+  guint i;
 
   modal = clutter_stage_get_grab_actor (p->stage) != NULL;
 
   if (modal != p->input_full) {
-    if (!niri_wayland_set_input_full (p->wayland, modal, &error)) {
-      g_warning ("niri-panel: failed to update input region: %s",
-                 error->message);
-      g_clear_error (&error);
-    } else {
+    gboolean ok = TRUE;
+
+    for (i = 0; i < p->outputs->len; i++) {
+      PresenterOutput *o = g_ptr_array_index (p->outputs, i);
+      GError *error = NULL;
+
+      if (!niri_wayland_set_input_full (o->wayland, modal, &error)) {
+        g_warning ("niri-panel: failed to update input region for %s: %s",
+                   o->name, error->message);
+        g_clear_error (&error);
+        ok = FALSE;
+      }
+    }
+
+    if (ok) {
       p->input_full = modal;
-      p->dirty = TRUE;
+      mark_all_dirty (p);
       g_message ("niri-panel: input region %s",
                  modal ? "full (modal)" : "panel only");
       if (modal) {
@@ -441,55 +573,67 @@ tick_cb (gpointer user_data)
     }
   }
 
-  if (p->dirty && !niri_wayland_is_buffer_busy (p->wayland)) {
+  for (i = 0; i < p->outputs->len; i++) {
+    PresenterOutput *o = g_ptr_array_index (p->outputs, i);
     gint cap_x, cap_y, cap_w, cap_h;
-    gint scale = p->render_scale;
+    gint scale = o->render_scale;
     gint pixel_w, pixel_h;
     gsize row_bytes;
     gint row;
     g_autoptr (GBytes) bytes = NULL;
     gsize size;
     const guint8 *data;
+    GError *error = NULL;
 
-    p->dirty = FALSE;
+    if (++o->tick_count >= 33) {
+      o->tick_count = 0;
+      o->dirty = TRUE;
+    }
 
-    if (p->damage_valid && !p->damage_full) {
-      cap_x = p->damage.x;
-      cap_y = p->damage.y;
-      cap_w = p->damage.width;
-      cap_h = p->damage.height;
-    } else if (p->damage_full) {
+    if (!o->dirty || niri_wayland_is_buffer_busy (o->wayland))
+      continue;
+
+    o->dirty = FALSE;
+
+    if (o->damage_valid && !o->damage_full) {
+      cap_x = o->damage.x;
+      cap_y = o->damage.y;
+      cap_w = o->damage.width;
+      cap_h = o->damage.height;
+    } else if (o->damage_full) {
       cap_x = 0;
       cap_y = 0;
-      cap_w = p->stage_width;
-      cap_h = p->stage_height;
+      cap_w = o->width;
+      cap_h = o->height;
     } else {
       /* Fallback refresh (e.g. clock) without a recorded redraw clip. */
       cap_x = 0;
       cap_y = 0;
-      cap_w = p->stage_width;
-      cap_h = p->panel_height;
+      cap_w = o->width;
+      cap_h = o->panel_height;
     }
 
-    cap_x = CLAMP (cap_x, 0, p->stage_width);
-    cap_y = CLAMP (cap_y, 0, p->stage_height);
-    cap_w = MIN (cap_w, p->stage_width - cap_x);
-    cap_h = MIN (cap_h, p->stage_height - cap_y);
+    cap_x = CLAMP (cap_x, 0, o->width);
+    cap_y = CLAMP (cap_y, 0, o->height);
+    cap_w = MIN (cap_w, o->width - cap_x);
+    cap_h = MIN (cap_h, o->height - cap_y);
     if (cap_w <= 0 || cap_h <= 0) {
-      p->damage_valid = FALSE;
-      p->damage_full = FALSE;
-      return G_SOURCE_CONTINUE;
+      o->damage_valid = FALSE;
+      o->damage_full = FALSE;
+      continue;
     }
 
     bytes = niri_capture_stage (G_OBJECT (p->stage),
-                                cap_x, cap_y, cap_w, cap_h,
+                                o->x + cap_x, o->y + cap_y,
+                                cap_w, cap_h,
                                 (gfloat) scale, &error);
     if (!bytes) {
-      g_warning ("niri-panel: capture failed: %s", error->message);
+      g_warning ("niri-panel: capture failed for %s: %s",
+                 o->name, error->message);
       g_clear_error (&error);
-      p->damage_valid = FALSE;
-      p->damage_full = FALSE;
-      return G_SOURCE_CONTINUE;
+      o->damage_valid = FALSE;
+      o->damage_full = FALSE;
+      continue;
     }
 
     pixel_w = cap_w * scale;
@@ -498,43 +642,128 @@ tick_cb (gpointer user_data)
 
     data = g_bytes_get_data (bytes, &size);
     if (!data || size < row_bytes * (gsize) pixel_h) {
-      g_warning ("niri-panel: capture returned an unexpectedly small buffer");
-      p->damage_valid = FALSE;
-      p->damage_full = FALSE;
-      return G_SOURCE_CONTINUE;
+      g_warning ("niri-panel: capture returned an unexpectedly small buffer "
+                 "for %s", o->name);
+      o->damage_valid = FALSE;
+      o->damage_full = FALSE;
+      continue;
     }
 
     for (row = 0; row < pixel_h; row++) {
-      memcpy (p->master +
-              (gsize) (cap_y * scale + row) * p->master_stride +
+      memcpy (o->master +
+              (gsize) (cap_y * scale + row) * o->master_stride +
               (gsize) cap_x * scale * 4,
               data + (gsize) row * row_bytes,
               row_bytes);
     }
-    p->damage_valid = FALSE;
-    p->damage_full = FALSE;
+    o->damage_valid = FALSE;
+    o->damage_full = FALSE;
 
-    if (!niri_wayland_update_frame (p->wayland, p->master,
+    if (!niri_wayland_update_frame (o->wayland, o->master,
                                     cap_x, cap_y, cap_w, cap_h,
                                     &error)) {
-      g_warning ("niri-panel: frame update failed: %s", error->message);
+      g_warning ("niri-panel: frame update failed for %s: %s",
+                 o->name, error->message);
       g_clear_error (&error);
-      return G_SOURCE_CONTINUE;
+      continue;
     }
 
-    if (!p->logged_update) {
-      p->logged_update = TRUE;
-      g_message ("niri-panel: live updates active");
+    if (!o->logged_update) {
+      o->logged_update = TRUE;
+      g_message ("niri-panel: live updates active for %s", o->name);
     }
   }
 
   return G_SOURCE_CONTINUE;
 }
 
+static gboolean
+parse_output_specs (const gchar *outputs,
+                    GArray      *specs,
+                    GError     **error)
+{
+  g_auto(GStrv) entries = NULL;
+  guint i;
+
+  if (!outputs || !*outputs)
+    return TRUE;
+
+  entries = g_strsplit (outputs, ";", -1);
+  for (i = 0; entries[i]; i++) {
+    g_auto(GStrv) fields = NULL;
+    OutputSpec spec = { 0 };
+    gchar *end = NULL;
+    gint64 value;
+
+    if (!*entries[i])
+      continue;
+
+    fields = g_strsplit (entries[i], ":", 6);
+    if (g_strv_length (fields) != 6) {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                   "Invalid output descriptor '%s'", entries[i]);
+      return FALSE;
+    }
+
+    spec.name = g_strdup (fields[0]);
+
+    value = g_ascii_strtoll (fields[1], &end, 10);
+    if (!end || *end || value <= 0) {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                   "Invalid render scale in output descriptor '%s'",
+                   entries[i]);
+      output_spec_clear (&spec);
+      return FALSE;
+    }
+    spec.render_scale = (gint) value;
+
+    value = g_ascii_strtoll (fields[2], &end, 10);
+    if (!end || *end) {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                   "Invalid x in output descriptor '%s'", entries[i]);
+      output_spec_clear (&spec);
+      return FALSE;
+    }
+    spec.x = (gint) value;
+
+    value = g_ascii_strtoll (fields[3], &end, 10);
+    if (!end || *end) {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                   "Invalid y in output descriptor '%s'", entries[i]);
+      output_spec_clear (&spec);
+      return FALSE;
+    }
+    spec.y = (gint) value;
+
+    value = g_ascii_strtoll (fields[4], &end, 10);
+    if (!end || *end || value <= 0) {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                   "Invalid width in output descriptor '%s'", entries[i]);
+      output_spec_clear (&spec);
+      return FALSE;
+    }
+    spec.width = (gint) value;
+
+    value = g_ascii_strtoll (fields[5], &end, 10);
+    if (!end || *end || value <= 0) {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                   "Invalid height in output descriptor '%s'", entries[i]);
+      output_spec_clear (&spec);
+      return FALSE;
+    }
+    spec.height = (gint) value;
+
+    g_array_append_val (specs, spec);
+  }
+
+  return TRUE;
+}
+
 gboolean
-niri_start (GObject  *stage,
-            GObject  *panel,
-            GError  **error)
+niri_start (GObject     *stage,
+            GObject     *panel,
+            const gchar *outputs,
+            GError     **error)
 {
   const gchar *display_name;
   ClutterStage *clutter_stage;
@@ -551,14 +780,9 @@ niri_start (GObject  *stage,
   ClutterStageView *stage_view;
   gint stage_width, stage_height;
   gint capture_height;
-  gint render_scale;
-  gint frame_pixel_width, frame_pixel_height, frame_stride;
-  gint master_width, master_height;
-  g_autoptr (GBytes) frame = NULL;
-  gsize frame_size;
-  const guint8 *frame_data;
-  NiriWayland *wayland;
+  g_autoptr(GArray) specs = NULL;
   Presenter *p;
+  guint i;
 
   if (!stage || !CLUTTER_IS_STAGE (stage)) {
     g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
@@ -581,13 +805,6 @@ niri_start (GObject  *stage,
   display_name = g_getenv ("NIRI_PANEL_WAYLAND_DISPLAY");
   if (!display_name || !*display_name)
     display_name = g_getenv ("WAYLAND_DISPLAY");
-
-  g_message ("niri-panel: starting presenter on host display '%s'",
-             display_name ? display_name : "(unset)");
-
-  wayland = niri_wayland_new (display_name, error);
-  if (!wayland)
-    return FALSE;
 
   clutter_stage = CLUTTER_STAGE (stage);
   stage_actor = CLUTTER_ACTOR (stage);
@@ -612,13 +829,28 @@ niri_start (GObject  *stage,
     g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
                  "Invalid stage/panel geometry: stage %dx%d, panel height %d",
                  stage_width, stage_height, capture_height);
-    niri_wayland_free (wayland);
     return FALSE;
   }
 
-  stage_view = clutter_stage_get_view_at (clutter_stage, 0, 0);
-  view_scale = stage_view ? clutter_stage_view_get_scale (stage_view) : 1.0f;
-  render_scale = MAX (1, (gint) roundf (view_scale));
+  specs = g_array_new (FALSE, FALSE, sizeof (OutputSpec));
+  g_array_set_clear_func (specs, (GDestroyNotify) output_spec_clear);
+
+  if (!parse_output_specs (outputs, specs, error))
+    return FALSE;
+
+  if (specs->len == 0) {
+    OutputSpec spec = { 0 };
+
+    stage_view = clutter_stage_get_view_at (clutter_stage, 0, 0);
+    view_scale = stage_view ? clutter_stage_view_get_scale (stage_view) : 1.0f;
+    spec.name = g_strdup (g_getenv ("NIRI_PANEL_OUTPUT"));
+    spec.render_scale = MAX (1, (gint) roundf (view_scale));
+    spec.x = 0;
+    spec.y = 0;
+    spec.width = stage_width;
+    spec.height = stage_height;
+    g_array_append_val (specs, spec);
+  }
 
   context = clutter_actor_get_context (stage_actor);
   backend = context ? clutter_context_get_backend (context) : NULL;
@@ -629,7 +861,6 @@ niri_start (GObject  *stage,
   if (!pointer) {
     g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
                  "Unable to create Clutter virtual pointer");
-    niri_wayland_free (wayland);
     return FALSE;
   }
 
@@ -640,80 +871,10 @@ niri_start (GObject  *stage,
     g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
                  "Unable to create Clutter virtual keyboard");
     g_object_unref (pointer);
-    niri_wayland_free (wayland);
-    return FALSE;
-  }
-
-  /* Headless Mutter skips initial pointer positioning, leaving it at (0,0). */
-  park_pointer (pointer, stage_width, stage_height);
-
-  frame = niri_capture_stage (stage, 0, 0,
-                              stage_width, capture_height,
-                              (gfloat) render_scale, error);
-  if (!frame) {
-    g_object_unref (keyboard);
-    g_object_unref (pointer);
-    niri_wayland_free (wayland);
-    return FALSE;
-  }
-
-  frame_data = g_bytes_get_data (frame, &frame_size);
-  frame_pixel_width = stage_width * render_scale;
-  frame_pixel_height = capture_height * render_scale;
-  frame_stride = frame_pixel_width * 4;
-  if (!frame_data ||
-      frame_size < (gsize) frame_stride * frame_pixel_height) {
-    g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                 "Capture returned an unexpectedly small buffer");
-    g_object_unref (keyboard);
-    g_object_unref (pointer);
-    niri_wayland_free (wayland);
-    return FALSE;
-  }
-
-  g_message ("niri-panel: captured %dx%d panel at %dx "
-             "(stage %dx%d logical, buffer %dx%d)",
-             stage_width, capture_height, render_scale,
-             stage_width, stage_height,
-             frame_pixel_width, frame_pixel_height);
-
-  if (!niri_wayland_present (wayland,
-                             (guint) stage_width,
-                             (guint) stage_height,
-                             (guint) capture_height,
-                             (guint) render_scale,
-                             frame_data,
-                             frame_pixel_width,
-                             frame_pixel_height,
-                             frame_stride,
-                             error)) {
-    g_object_unref (keyboard);
-    g_object_unref (pointer);
-    niri_wayland_free (wayland);
     return FALSE;
   }
 
   p = g_new0 (Presenter, 1);
-  master_width = stage_width * render_scale;
-  master_height = stage_height * render_scale;
-  p->master = g_try_malloc0 ((gsize) master_width * 4 * master_height);
-  if (!p->master) {
-    g_set_error (error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
-                 "Unable to allocate master frame buffer");
-    g_free (p);
-    g_object_unref (keyboard);
-    g_object_unref (pointer);
-    niri_wayland_free (wayland);
-    return FALSE;
-  }
-  p->master_stride = master_width * 4;
-  for (gint row = 0; row < frame_pixel_height; row++) {
-    memcpy (p->master + (gsize) row * p->master_stride,
-            frame_data + (gsize) row * frame_stride,
-            (gsize) frame_stride);
-  }
-
-  p->wayland = wayland;
   p->stage = clutter_stage;
   p->panel = panel_actor;
   p->pointer = pointer;
@@ -721,11 +882,101 @@ niri_start (GObject  *stage,
   p->stage_width = stage_width;
   p->stage_height = stage_height;
   p->panel_height = capture_height;
-  p->render_scale = render_scale;
-  p->input_full = FALSE;
+  p->outputs = g_ptr_array_new ();
+  presenter = p;
 
-  niri_wayland_set_pointer_callbacks (wayland, &pointer_callbacks, p);
-  niri_wayland_set_keyboard_callbacks (wayland, &keyboard_callbacks, p);
+  /* Headless Mutter skips initial pointer positioning, leaving it at (0,0). */
+  park_pointer (pointer, stage_width, stage_height);
+
+  for (i = 0; i < specs->len; i++) {
+    OutputSpec *spec = &g_array_index (specs, OutputSpec, i);
+    PresenterOutput *o;
+    NiriWayland *wayland;
+    g_autoptr (GBytes) frame = NULL;
+    gsize frame_size;
+    const guint8 *frame_data;
+    gint frame_pixel_width, frame_pixel_height, frame_stride;
+    gint master_width, master_height;
+    gint row;
+
+    wayland = niri_wayland_new (display_name, error);
+    if (!wayland)
+      goto fail;
+
+    frame = niri_capture_stage (stage, spec->x, spec->y,
+                                spec->width, capture_height,
+                                (gfloat) spec->render_scale, error);
+    if (!frame) {
+      niri_wayland_free (wayland);
+      goto fail;
+    }
+
+    frame_data = g_bytes_get_data (frame, &frame_size);
+    frame_pixel_width = spec->width * spec->render_scale;
+    frame_pixel_height = capture_height * spec->render_scale;
+    frame_stride = frame_pixel_width * 4;
+    if (!frame_data ||
+        frame_size < (gsize) frame_stride * frame_pixel_height) {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                   "Capture returned an unexpectedly small buffer");
+      niri_wayland_free (wayland);
+      goto fail;
+    }
+
+    g_message ("niri-panel: captured %dx%d panel on %s at %dx "
+               "(stage %dx%d@%d,%d logical, buffer %dx%d)",
+               spec->width, capture_height,
+               spec->name && *spec->name ? spec->name : "?",
+               spec->render_scale,
+               spec->width, spec->height, spec->x, spec->y,
+               frame_pixel_width, frame_pixel_height);
+
+    if (!niri_wayland_present (wayland,
+                               spec->name,
+                               (guint) spec->width,
+                               (guint) spec->height,
+                               (guint) capture_height,
+                               (guint) spec->render_scale,
+                               frame_data,
+                               frame_pixel_width,
+                               frame_pixel_height,
+                               frame_stride,
+                               error)) {
+      niri_wayland_free (wayland);
+      goto fail;
+    }
+
+    o = g_new0 (PresenterOutput, 1);
+    o->presenter = p;
+    o->wayland = wayland;
+    o->name = g_strdup (spec->name && *spec->name ? spec->name : "?");
+    o->x = spec->x;
+    o->y = spec->y;
+    o->width = spec->width;
+    o->height = spec->height;
+    o->render_scale = spec->render_scale;
+    o->panel_height = capture_height;
+
+    master_width = o->width * o->render_scale;
+    master_height = o->height * o->render_scale;
+    o->master = g_try_malloc0 ((gsize) master_width * 4 * master_height);
+    if (!o->master) {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
+                   "Unable to allocate master frame buffer");
+      presenter_output_free (o);
+      goto fail;
+    }
+    o->master_stride = master_width * 4;
+    for (row = 0; row < frame_pixel_height; row++) {
+      memcpy (o->master + (gsize) row * o->master_stride,
+              frame_data + (gsize) row * frame_stride,
+              (gsize) frame_stride);
+    }
+
+    g_ptr_array_add (p->outputs, o);
+    niri_wayland_set_pointer_callbacks (wayland, &pointer_callbacks, o);
+    niri_wayland_set_keyboard_callbacks (wayland, &keyboard_callbacks, o);
+  }
 
   p->after_paint_id =
     g_signal_connect (clutter_stage, "after-paint",
@@ -735,14 +986,18 @@ niri_start (GObject  *stage,
                       G_CALLBACK (on_stage_paint_view), p);
   p->tick_id = g_timeout_add (30, tick_cb, p);
 
-  presenter = p;
   return TRUE;
+
+fail:
+  niri_stop ();
+  return FALSE;
 }
 
 void
 niri_stop (void)
 {
   Presenter *p = presenter;
+  guint i;
 
   if (!p)
     return;
@@ -775,8 +1030,11 @@ niri_stop (void)
     p->pointer = NULL;
   }
 
-  niri_wayland_free (p->wayland);
-  g_free (p->master);
+  for (i = 0; i < p->outputs->len; i++) {
+    PresenterOutput *o = g_ptr_array_index (p->outputs, i);
+    presenter_output_free (o);
+  }
+  g_ptr_array_free (p->outputs, TRUE);
   g_free (p);
 }
 
@@ -789,7 +1047,11 @@ niri_set_input_rect (gint x,
   if (!presenter)
     return;
 
-  niri_wayland_set_input_rect (presenter->wayland, x, y, width, height);
+  presenter->input_rect_x = x;
+  presenter->input_rect_y = y;
+  presenter->input_rect_width = MAX (0, width);
+  presenter->input_rect_height = MAX (0, height);
+  update_input_rect (presenter);
 }
 
 void

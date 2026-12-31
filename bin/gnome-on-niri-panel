@@ -45,88 +45,12 @@ if [[ ! -S "$HOST_WAYLAND_PATH" ]]; then
     exit 1
 fi
 
-WIDTH="${NIRI_PANEL_WIDTH:-}"
-HEIGHT="${NIRI_PANEL_HEIGHT:-}"
-SCALE="${NIRI_PANEL_SCALE:-}"
-OUTPUT="${NIRI_PANEL_OUTPUT:-}"
-HOST_SCALE=""
+WIDTH_ARG="${NIRI_PANEL_WIDTH:-}"
+HEIGHT_ARG="${NIRI_PANEL_HEIGHT:-}"
+SCALE_ARG="${NIRI_PANEL_SCALE:-}"
+OUTPUT_ARG="${NIRI_PANEL_OUTPUT:-}"
 NIRI_BIN="${NIRI_PANEL_NIRI_BIN:-niri}"
-
-if [[ -z "$WIDTH" || -z "$HEIGHT" ]] &&
-   command -v "$NIRI_BIN" >/dev/null 2>&1 &&
-   command -v python3 >/dev/null 2>&1; then
-    DETECTED="$("$NIRI_BIN" msg --json outputs 2>/dev/null | python3 -c '
-import json, math, sys
-
-try:
-    data = json.load(sys.stdin)
-except Exception:
-    sys.exit(1)
-
-outputs = list(data.values()) if isinstance(data, dict) else data
-outputs = [o for o in outputs if isinstance(o, dict) and o.get("logical")]
-if not outputs:
-    sys.exit(1)
-
-output = next((o for o in outputs if o.get("focused")), None)
-if output is None:
-    output = next((o for o in outputs if o.get("active_workspace_id") is not None),
-                  outputs[0])
-
-logical = output.get("logical") or {}
-width = logical.get("width")
-height = logical.get("height")
-scale = output.get("scale") or logical.get("scale") or 1.0
-scale = float(scale)
-
-if not width or not height:
-    modes = output.get("modes") or []
-    index = output.get("current_mode")
-    if isinstance(index, int) and 0 <= index < len(modes):
-        mode = modes[index]
-        width = mode.get("width")
-        height = mode.get("height")
-        if width and height:
-            width = int(round(width / scale))
-            height = int(round(height / scale))
-
-if not width or not height:
-    sys.exit(1)
-
-render_scale = max(1, int(math.ceil(scale - 1e-6)))
-name = output.get("name") or ""
-print(int(width), int(height), render_scale, scale, name)
-' 2>/dev/null || true)"
-    if [[ -n "$DETECTED" ]]; then
-        read -r DETECTED_WIDTH DETECTED_HEIGHT DETECTED_SCALE HOST_SCALE DETECTED_OUTPUT <<<"$DETECTED"
-        WIDTH="${WIDTH:-$DETECTED_WIDTH}"
-        HEIGHT="${HEIGHT:-$DETECTED_HEIGHT}"
-        SCALE="${SCALE:-$DETECTED_SCALE}"
-        OUTPUT="${OUTPUT:-$DETECTED_OUTPUT}"
-    fi
-fi
-
-WIDTH="${WIDTH:-1920}"
-HEIGHT="${HEIGHT:-1080}"
-SCALE="${SCALE:-1}"
 INNER_DISPLAY="${NIRI_PANEL_INNER_DISPLAY:-gnome-panel-inner}"
-
-if ! [[ "$WIDTH" =~ ^[0-9]+$ && "$HEIGHT" =~ ^[0-9]+$ &&
-         "$SCALE" =~ ^[0-9]+$ ]] || [[ "$WIDTH" -le 0 || "$HEIGHT" -le 0 || "$SCALE" -le 0 ]]; then
-    echo "gnome-on-niri: invalid output geometry: ${WIDTH}x${HEIGHT} at ${SCALE}x" >&2
-    exit 1
-fi
-
-VIRTUAL_WIDTH=$((WIDTH * SCALE))
-VIRTUAL_HEIGHT=$((HEIGHT * SCALE))
-
-if [[ -n "$HOST_SCALE" ]]; then
-    echo "gnome-on-niri: output ${OUTPUT:-?} is ${WIDTH}x${HEIGHT} logical at host scale ${HOST_SCALE}; rendering at ${SCALE}x (${VIRTUAL_WIDTH}x${VIRTUAL_HEIGHT})" >&2
-else
-    echo "gnome-on-niri: virtual output ${WIDTH}x${HEIGHT} logical, rendering at ${SCALE}x (${VIRTUAL_WIDTH}x${VIRTUAL_HEIGHT})" >&2
-fi
-
-export NIRI_PANEL_OUTPUT="$OUTPUT"
 
 XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && ! -S "$XDG_RUNTIME_DIR/bus" ]]; then
@@ -136,14 +60,19 @@ fi
 HOST_DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 export NIRI_PANEL_HOST_DBUS_SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS"
 
-RUNTIME_TMP="$(mktemp -d "$XDG_RUNTIME_DIR/gnome-on-niri.XXXXXX")"
-chmod 700 "$RUNTIME_TMP"
-PROXY_SOCKET="$RUNTIME_TMP/bus"
+RUNTIME_TMP=""
+PROXY_SOCKET=""
 PROXY_PID=""
 RFKILL_PID=""
+SHELL_PID=""
 SCALE_CHANGED=0
 ACTIVATION_ENV_CHANGED=0
 ORIGINAL_SCALE=""
+OUTPUT=""
+GLOBAL_SCALE=1
+OUTPUT_SIGNATURE=""
+NIRI_PANEL_OUTPUTS=""
+VIRTUAL_MONITORS=()
 
 set_activation_desktop() {
     command -v gdbus >/dev/null 2>&1 || return 1
@@ -155,7 +84,29 @@ set_activation_desktop() {
             >/dev/null 2>&1
 }
 
+stop_shell() {
+    local pid="$SHELL_PID"
+    SHELL_PID=""
+
+    if [[ -z "$pid" ]]; then
+        return
+    fi
+
+    if kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || true
+        for _ in {1..50}; do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+    fi
+    wait "$pid" 2>/dev/null || true
+}
+
 cleanup() {
+    stop_shell
     if [[ "$ACTIVATION_ENV_CHANGED" == 1 ]]; then
         set_activation_desktop "$ORIGINAL_XDG_CURRENT_DESKTOP" || true
         ACTIVATION_ENV_CHANGED=0
@@ -181,7 +132,247 @@ cleanup() {
         RUNTIME_TMP=""
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+get_output_signature() {
+    if ! command -v "$NIRI_BIN" >/dev/null 2>&1 ||
+       ! command -v python3 >/dev/null 2>&1; then
+        return
+    fi
+
+    "$NIRI_BIN" msg --json outputs 2>/dev/null | \
+        python3 -c '
+import json, math, sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+
+outputs = list(data.values()) if isinstance(data, dict) else data
+rows = []
+for output in outputs:
+    if not isinstance(output, dict):
+        continue
+    logical = output.get("logical") or {}
+    width = logical.get("width")
+    height = logical.get("height")
+    scale = output.get("scale") or logical.get("scale") or 1.0
+    try:
+        scale = float(scale)
+    except Exception:
+        scale = 1.0
+
+    if not width or not height:
+        modes = output.get("modes") or []
+        index = output.get("current_mode")
+        if isinstance(index, int) and 0 <= index < len(modes):
+            mode = modes[index]
+            width = mode.get("width")
+            height = mode.get("height")
+            if width and height:
+                width = int(round(width / scale))
+                height = int(round(height / scale))
+
+    if not width or not height:
+        continue
+
+    render_scale = max(1, int(math.ceil(scale - 1e-6)))
+    rows.append((output.get("name") or "", int(width), int(height),
+                 render_scale, scale))
+
+rows.sort()
+if not rows:
+    print("none")
+else:
+    for name, width, height, render_scale, scale in rows:
+        print("%s;%s;%s;%s;%s" % (name, width, height, render_scale, scale))
+' 2>/dev/null || true
+}
+
+prepare_outputs() {
+    local WIDTH="$WIDTH_ARG"
+    local HEIGHT="$HEIGHT_ARG"
+    local SCALE="$SCALE_ARG"
+    local OUTPUT="$OUTPUT_ARG"
+    local DETECTED=""
+    local -a ENTRIES=()
+    local -a OUT_NAMES=()
+    local -a OUT_WIDTHS=()
+    local -a OUT_HEIGHTS=()
+    local -a OUT_SCALES=()
+    local -a OUT_HOST_SCALES=()
+    local PRIMARY_OUTPUT=""
+
+    if command -v "$NIRI_BIN" >/dev/null 2>&1 &&
+       command -v python3 >/dev/null 2>&1; then
+        DETECTED="$("$NIRI_BIN" msg --json outputs 2>/dev/null | \
+            python3 -c '
+import json, math, sys
+
+width_arg, height_arg, scale_arg, output_arg = sys.argv[1:5]
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+
+outputs = list(data.values()) if isinstance(data, dict) else data
+entries = []
+for output in outputs:
+    if not isinstance(output, dict):
+        continue
+    logical = output.get("logical") or {}
+    width = logical.get("width")
+    height = logical.get("height")
+    scale = output.get("scale") or logical.get("scale") or 1.0
+    try:
+        scale = float(scale)
+    except Exception:
+        scale = 1.0
+
+    if not width or not height:
+        modes = output.get("modes") or []
+        index = output.get("current_mode")
+        if isinstance(index, int) and 0 <= index < len(modes):
+            mode = modes[index]
+            width = mode.get("width")
+            height = mode.get("height")
+            if width and height:
+                width = int(round(width / scale))
+                height = int(round(height / scale))
+
+    if not width or not height:
+        continue
+
+    entries.append({
+        "name": output.get("name") or "",
+        "width": int(width),
+        "height": int(height),
+        "scale": scale,
+        "focused": bool(output.get("focused")),
+        "active": output.get("active_workspace_id") is not None,
+    })
+
+if output_arg:
+    filtered = [e for e in entries if e["name"] == output_arg]
+    if filtered:
+        entries = filtered
+
+if width_arg or height_arg or scale_arg:
+    if entries:
+        selected = next((e for e in entries if e["focused"]), None)
+        if selected is None:
+            selected = next((e for e in entries if e["active"]),
+                            entries[0])
+        selected = dict(selected)
+    else:
+        selected = {
+            "name": output_arg or "",
+            "width": 1920,
+            "height": 1080,
+            "scale": 1.0,
+            "focused": True,
+            "active": True,
+        }
+    if width_arg:
+        if not width_arg.isdigit():
+            sys.exit(1)
+        selected["width"] = int(width_arg)
+    if height_arg:
+        if not height_arg.isdigit():
+            sys.exit(1)
+        selected["height"] = int(height_arg)
+    if scale_arg:
+        try:
+            selected["scale"] = float(scale_arg)
+        except Exception:
+            sys.exit(1)
+    entries = [selected]
+
+entries.sort(key=lambda e: e["name"])
+if not entries:
+    sys.exit(1)
+
+primary = next((i for i, e in enumerate(entries) if e["focused"]), None)
+if primary is None:
+    primary = next((i for i, e in enumerate(entries) if e["active"]), 0)
+
+for i, entry in enumerate(entries):
+    render_scale = max(1, int(math.ceil(entry["scale"] - 1e-6)))
+    print("%s;%s;%s;%s;%s;%s" % (
+        entry["name"], entry["width"], entry["height"], render_scale,
+        entry["scale"], 1 if i == primary else 0))
+' "$WIDTH" "$HEIGHT" "$SCALE" "$OUTPUT" 2>/dev/null || true)"
+    fi
+
+    if [[ -n "$DETECTED" ]]; then
+        mapfile -t ENTRIES <<<"$DETECTED"
+    fi
+    if [[ ${#ENTRIES[@]} -eq 0 ]]; then
+        WIDTH="${WIDTH:-1920}"
+        HEIGHT="${HEIGHT:-1080}"
+        SCALE="${SCALE:-1}"
+        ENTRIES=("${OUTPUT};${WIDTH};${HEIGHT};${SCALE};1;1")
+    fi
+
+    GLOBAL_SCALE=1
+    for entry in "${ENTRIES[@]}"; do
+        local NAME WIDTH_VALUE HEIGHT_VALUE RENDER_SCALE HOST_SCALE IS_PRIMARY
+        IFS=';' read -r NAME WIDTH_VALUE HEIGHT_VALUE RENDER_SCALE HOST_SCALE IS_PRIMARY <<<"$entry"
+        if ! [[ "$WIDTH_VALUE" =~ ^[0-9]+$ && "$HEIGHT_VALUE" =~ ^[0-9]+$ &&
+                 "$RENDER_SCALE" =~ ^[0-9]+$ ]] ||
+           [[ "$WIDTH_VALUE" -le 0 || "$HEIGHT_VALUE" -le 0 || "$RENDER_SCALE" -le 0 ]]; then
+            echo "gnome-on-niri: invalid output geometry: ${WIDTH_VALUE}x${HEIGHT_VALUE} at ${RENDER_SCALE}x" >&2
+            exit 1
+        fi
+        if [[ "$IS_PRIMARY" == "1" ]]; then
+            PRIMARY_OUTPUT="$NAME"
+        fi
+        if [[ "$RENDER_SCALE" -gt "$GLOBAL_SCALE" ]]; then
+            GLOBAL_SCALE="$RENDER_SCALE"
+        fi
+        OUT_NAMES+=("$NAME")
+        OUT_WIDTHS+=("$WIDTH_VALUE")
+        OUT_HEIGHTS+=("$HEIGHT_VALUE")
+        OUT_SCALES+=("$RENDER_SCALE")
+        OUT_HOST_SCALES+=("$HOST_SCALE")
+    done
+
+    if [[ -z "$PRIMARY_OUTPUT" ]]; then
+        PRIMARY_OUTPUT="${OUT_NAMES[0]}"
+    fi
+    OUTPUT="$PRIMARY_OUTPUT"
+
+    VIRTUAL_MONITORS=()
+    NIRI_PANEL_OUTPUTS=""
+    for i in "${!OUT_NAMES[@]}"; do
+        local NAME="${OUT_NAMES[$i]}"
+        local WIDTH_VALUE="${OUT_WIDTHS[$i]}"
+        local HEIGHT_VALUE="${OUT_HEIGHTS[$i]}"
+        local RENDER_SCALE="${OUT_SCALES[$i]}"
+        local HOST_SCALE="${OUT_HOST_SCALES[$i]}"
+        local VIRTUAL_WIDTH=$((WIDTH_VALUE * GLOBAL_SCALE))
+        local VIRTUAL_HEIGHT=$((HEIGHT_VALUE * GLOBAL_SCALE))
+        VIRTUAL_MONITORS+=(--virtual-monitor "${VIRTUAL_WIDTH}x${VIRTUAL_HEIGHT}@60")
+        NIRI_PANEL_OUTPUTS+="${NAME};${WIDTH_VALUE};${HEIGHT_VALUE};${RENDER_SCALE};${HOST_SCALE}"$'\n'
+        if [[ -n "$HOST_SCALE" ]]; then
+            echo "gnome-on-niri: output ${NAME:-?} is ${WIDTH_VALUE}x${HEIGHT_VALUE} logical at host scale ${HOST_SCALE}; rendering at ${RENDER_SCALE}x (virtual ${VIRTUAL_WIDTH}x${VIRTUAL_HEIGHT})" >&2
+        else
+            echo "gnome-on-niri: virtual output ${NAME:-?} is ${WIDTH_VALUE}x${HEIGHT_VALUE} logical, rendering at ${RENDER_SCALE}x (virtual ${VIRTUAL_WIDTH}x${VIRTUAL_HEIGHT})" >&2
+        fi
+    done
+
+    export NIRI_PANEL_OUTPUT="$OUTPUT"
+    export NIRI_PANEL_OUTPUTS
+    OUTPUT_SIGNATURE="$(get_output_signature || true)"
+}
+
+RUNTIME_TMP="$(mktemp -d "$XDG_RUNTIME_DIR/gnome-on-niri.XXXXXX")"
+chmod 700 "$RUNTIME_TMP"
+PROXY_SOCKET="$RUNTIME_TMP/bus"
 
 # Expose the host session bus to GNOME Shell with a restricted ownership policy,
 # so host-integrated services (calendar, weather, clocks) and user GSettings
@@ -226,21 +417,8 @@ else
     SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS"
 fi
 
-# Headless Mutter has no physical monitor size; temporarily set GNOME's scaling
-# factor to the render scale and restore it when the panel exits.
 ORIGINAL_SCALE="$(DBUS_SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS" \
     gsettings get org.gnome.desktop.interface scaling-factor 2>/dev/null || true)"
-if [[ "$ORIGINAL_SCALE" != "uint32 $SCALE" ]]; then
-    if [[ -n "$ORIGINAL_SCALE" ]] &&
-       DBUS_SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS" \
-           gsettings set org.gnome.desktop.interface scaling-factor "$SCALE" \
-           >/dev/null 2>&1; then
-        SCALE_CHANGED=1
-    else
-        echo "gnome-on-niri: failed to set GNOME scaling factor to $SCALE" >&2
-        exit 1
-    fi
-fi
 
 if [[ -x /usr/libexec/gsd-rfkill ]]; then
     HAS_RFKILL="$(DBUS_SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS" \
@@ -269,15 +447,74 @@ fi
 # startup (e.g. GNOME Calendar for text/calendar instead of host defaults).
 export XDG_CURRENT_DESKTOP=GNOME
 
-SHELL_ARGS=(
-    --headless
-    --no-x11
-    --wayland
-    --wayland-display="$INNER_DISPLAY"
-    --virtual-monitor "${VIRTUAL_WIDTH}x${VIRTUAL_HEIGHT}@60"
-    --mode=niri-panel
-)
+while true; do
+    prepare_outputs
 
-export DBUS_SESSION_BUS_ADDRESS="$SESSION_BUS_ADDRESS"
-LD_PRELOAD="$NATIVE_BUILD/libniri-panel-dbus.so${LD_PRELOAD:+:$LD_PRELOAD}" \
-    "$GNOME_SHELL" "${SHELL_ARGS[@]}"
+    # Headless Mutter has no physical monitor size; temporarily set GNOME's
+    # scaling factor to the highest render scale and restore it on exit.
+    CURRENT_SCALE="$(DBUS_SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS" \
+        gsettings get org.gnome.desktop.interface scaling-factor 2>/dev/null || true)"
+    if [[ "$CURRENT_SCALE" != "uint32 $GLOBAL_SCALE" ]]; then
+        if [[ -n "$CURRENT_SCALE" ]] &&
+           DBUS_SESSION_BUS_ADDRESS="$HOST_DBUS_SESSION_BUS_ADDRESS" \
+               gsettings set org.gnome.desktop.interface scaling-factor "$GLOBAL_SCALE" \
+               >/dev/null 2>&1; then
+            if [[ "$ORIGINAL_SCALE" == "uint32 $GLOBAL_SCALE" ]]; then
+                SCALE_CHANGED=0
+            else
+                SCALE_CHANGED=1
+            fi
+        else
+            echo "gnome-on-niri: failed to set GNOME scaling factor to $GLOBAL_SCALE" >&2
+            exit 1
+        fi
+    fi
+
+    SHELL_ARGS=(
+        --headless
+        --no-x11
+        --wayland
+        --wayland-display="$INNER_DISPLAY"
+        "${VIRTUAL_MONITORS[@]}"
+        --mode=niri-panel
+    )
+
+    export DBUS_SESSION_BUS_ADDRESS="$SESSION_BUS_ADDRESS"
+    LD_PRELOAD="$NATIVE_BUILD/libniri-panel-dbus.so${LD_PRELOAD:+:$LD_PRELOAD}" \
+        "$GNOME_SHELL" "${SHELL_ARGS[@]}" &
+    SHELL_PID=$!
+
+    RESTART_REQUESTED=0
+    PENDING_SIGNATURE=""
+    while kill -0 "$SHELL_PID" 2>/dev/null; do
+        sleep 1
+        if ! kill -0 "$SHELL_PID" 2>/dev/null; then
+            break
+        fi
+        NEW_SIGNATURE="$(get_output_signature || true)"
+        if [[ -z "$NEW_SIGNATURE" || -z "$OUTPUT_SIGNATURE" ||
+              "$NEW_SIGNATURE" == "$OUTPUT_SIGNATURE" ]]; then
+            PENDING_SIGNATURE=""
+            continue
+        fi
+        if [[ "$NEW_SIGNATURE" != "$PENDING_SIGNATURE" ]]; then
+            PENDING_SIGNATURE="$NEW_SIGNATURE"
+            continue
+        fi
+        echo "gnome-on-niri: output configuration changed; restarting panel" >&2
+        RESTART_REQUESTED=1
+        stop_shell
+        break
+    done
+
+    SHELL_STATUS=0
+    if [[ -n "$SHELL_PID" ]]; then
+        wait "$SHELL_PID" || SHELL_STATUS=$?
+        SHELL_PID=""
+    fi
+
+    if [[ "$RESTART_REQUESTED" == 1 ]]; then
+        continue
+    fi
+    exit "$SHELL_STATUS"
+done

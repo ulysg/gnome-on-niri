@@ -21,6 +21,12 @@ typedef struct
   gpointer data;
   gsize size;
   gboolean busy;
+  gboolean dirty_full;
+  gboolean dirty_valid;
+  gint dirty_x;
+  gint dirty_y;
+  gint dirty_width;
+  gint dirty_height;
 } BufferSlot;
 
 typedef struct
@@ -676,6 +682,9 @@ commit_frame (NiriWayland  *self,
     }
   }
 
+  slot->dirty_full = FALSE;
+  slot->dirty_valid = FALSE;
+
   wl_surface_attach (self->surface, slot->buffer, 0, 0);
   wl_surface_damage (self->surface, 0, 0,
                      (gint32) self->width, (gint32) self->height);
@@ -888,6 +897,8 @@ niri_wayland_new (const gchar  *display_name,
   self = g_new0 (NiriWayland, 1);
   self->buffers[0].fd = -1;
   self->buffers[1].fd = -1;
+  self->buffers[0].dirty_full = TRUE;
+  self->buffers[1].dirty_full = TRUE;
   self->reserve_shm_fd = -1;
   self->xkb_context = xkb_context_new (XKB_CONTEXT_NO_FLAGS);
 
@@ -909,6 +920,15 @@ niri_wayland_new (const gchar  *display_name,
     return NULL;
   }
 
+  /* Output bind requests were issued during the first roundtrip; dispatch
+   * their name/geometry events before looking up outputs by name. */
+  if (wl_display_roundtrip (self->display) < 0) {
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                 "Wayland roundtrip failed while discovering outputs");
+    niri_wayland_free (self);
+    return NULL;
+  }
+
   if (!self->compositor || !self->shm || !self->layer_shell) {
     g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
                  "Host Wayland compositor is missing wl_compositor, "
@@ -922,6 +942,7 @@ niri_wayland_new (const gchar  *display_name,
 
 gboolean
 niri_wayland_present (NiriWayland        *self,
+                      const gchar        *output_name,
                       guint               width,
                       guint               height,
                       guint               exclusive_height,
@@ -979,7 +1000,12 @@ niri_wayland_present (NiriWayland        *self,
   self->panel_height = exclusive_height;
   self->input_full = FALSE;
 
-  target_output = find_output (self, g_getenv ("NIRI_PANEL_OUTPUT"));
+  target_output = find_output (self, output_name);
+  if (output_name && *output_name && !target_output) {
+    g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                 "Wayland output '%s' not found", output_name);
+    return FALSE;
+  }
 
   self->surface = wl_compositor_create_surface (self->compositor);
   wl_surface_add_listener (self->surface, &surface_listener, self);
@@ -1116,6 +1142,70 @@ niri_wayland_is_buffer_busy (NiriWayland *self)
   return self->buffers[0].busy && self->buffers[1].busy;
 }
 
+static void
+merge_buffer_damage (BufferSlot *slot,
+                     gint        x,
+                     gint        y,
+                     gint        width,
+                     gint        height)
+{
+  gint x2, y2;
+
+  if (slot->dirty_full)
+    return;
+
+  if (!slot->dirty_valid) {
+    slot->dirty_x = x;
+    slot->dirty_y = y;
+    slot->dirty_width = width;
+    slot->dirty_height = height;
+    slot->dirty_valid = TRUE;
+    return;
+  }
+
+  x2 = MAX (slot->dirty_x + slot->dirty_width, x + width);
+  y2 = MAX (slot->dirty_y + slot->dirty_height, y + height);
+  slot->dirty_x = MIN (slot->dirty_x, x);
+  slot->dirty_y = MIN (slot->dirty_y, y);
+  slot->dirty_width = x2 - slot->dirty_x;
+  slot->dirty_height = y2 - slot->dirty_y;
+}
+
+static void
+sync_buffer_slot (BufferSlot   *slot,
+                  const guint8 *pixels,
+                  gint          pixel_width,
+                  gint          pixel_height,
+                  gint          stride)
+{
+  guint8 *mapped = slot->data;
+  gint x = 0, y = 0, width = pixel_width, height = pixel_height;
+  gint row;
+
+  if (!slot->dirty_full) {
+    if (!slot->dirty_valid)
+      return;
+
+    x = CLAMP (slot->dirty_x, 0, pixel_width);
+    y = CLAMP (slot->dirty_y, 0, pixel_height);
+    width = CLAMP (slot->dirty_x + slot->dirty_width, x, pixel_width) - x;
+    height = CLAMP (slot->dirty_y + slot->dirty_height, y, pixel_height) - y;
+    if (width <= 0 || height <= 0) {
+      slot->dirty_valid = FALSE;
+      return;
+    }
+  }
+
+  for (row = y; row < y + height; row++) {
+    memcpy (mapped + (gsize) row * stride + (gsize) x * 4,
+            pixels + (gsize) row * stride + (gsize) x * 4,
+            (gsize) width * 4);
+  }
+
+  slot->dirty_full = FALSE;
+  slot->dirty_valid = FALSE;
+}
+
 gboolean
 niri_wayland_update_frame (NiriWayland  *self,
                            const guint8 *pixels,
@@ -1126,10 +1216,11 @@ niri_wayland_update_frame (NiriWayland  *self,
                            GError      **error)
 {
   BufferSlot *slot = NULL;
-  guint8 *mapped;
+  gint scale;
   gint pixel_width;
   gint pixel_height;
   gint stride;
+  gint pixel_x, pixel_y, pixel_w, pixel_h;
   guint i;
 
   g_return_val_if_fail (self != NULL, FALSE);
@@ -1152,6 +1243,19 @@ niri_wayland_update_frame (NiriWayland  *self,
   if (width <= 0 || height <= 0)
     return TRUE;
 
+  scale = (gint) self->render_scale;
+  pixel_width = (gint) self->width * scale;
+  pixel_height = (gint) self->height * scale;
+  stride = pixel_width * 4;
+  pixel_x = x * scale;
+  pixel_y = y * scale;
+  pixel_w = width * scale;
+  pixel_h = height * scale;
+
+  for (i = 0; i < G_N_ELEMENTS (self->buffers); i++)
+    merge_buffer_damage (&self->buffers[i],
+                         pixel_x, pixel_y, pixel_w, pixel_h);
+
   for (i = 0; i < G_N_ELEMENTS (self->buffers); i++) {
     if (!self->buffers[i].busy) {
       slot = &self->buffers[i];
@@ -1164,11 +1268,7 @@ niri_wayland_update_frame (NiriWayland  *self,
   if (!ensure_buffer_slot (self, slot, error))
     return FALSE;
 
-  pixel_width = (gint) self->width * (gint) self->render_scale;
-  pixel_height = (gint) self->height * (gint) self->render_scale;
-  stride = pixel_width * 4;
-  mapped = slot->data;
-  memcpy (mapped, pixels, (gsize) stride * pixel_height);
+  sync_buffer_slot (slot, pixels, pixel_width, pixel_height, stride);
 
   wl_surface_attach (self->surface, slot->buffer, 0, 0);
   wl_surface_damage (self->surface, x, y, width, height);
