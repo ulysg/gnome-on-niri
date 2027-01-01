@@ -1,6 +1,7 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 import Niri from 'gi://Niri';
@@ -207,6 +208,15 @@ export default class NiriPanelExtension extends Extension {
         this._appDisplay = null;
         this._appGridVisible = false;
         this._appGridSignalIds = [];
+        this._clipboardSelection = null;
+        this._clipboardOwnerId = 0;
+        this._clipboardText = null;
+        this._clipboardSyncingFromHost = false;
+        this._clipboardWatcherProc = null;
+        this._clipboardWatcherStdout = null;
+        this._clipboardWatcherCancellable = null;
+        this._clipboardSyncProc = null;
+        this._clipboardWriteProc = null;
         this._volumeOutput = null;
         this._volumeControl = null;
         this._volumeControlSignalIds = [];
@@ -264,6 +274,7 @@ export default class NiriPanelExtension extends Extension {
         this._setupDash();
         this._setupSearch();
         this._setupAppGrid();
+        this._setupClipboard();
 
         this._hideShellBackground();
         this._startNiriWorkspaceWatcher();
@@ -713,6 +724,7 @@ export default class NiriPanelExtension extends Extension {
         }
 
         this._appDisplay = new AppDisplay.AppDisplay();
+        this._disableAppViewDrag(this._appDisplay);
         this._appDisplay.addFolderDialog = dialog => {
             layoutManager.uiGroup.add_child(dialog);
             dialog.connect('open-state-changed', (o, isOpen) => {
@@ -762,6 +774,277 @@ export default class NiriPanelExtension extends Extension {
             actor = actor.get_parent();
         }
         return true;
+    }
+
+    _setupClipboard() {
+        const selection = global.display.get_selection?.();
+        if (selection) {
+            this._clipboardSelection = selection;
+            this._clipboardOwnerId = selection.connect('owner-changed',
+                (_selection, selectionType) => {
+                    if (selectionType !==
+                        Meta.SelectionType.SELECTION_CLIPBOARD)
+                        return;
+                    this._onShellClipboardChanged();
+                });
+        }
+
+        this._startClipboardWatcher();
+        this._syncHostClipboard();
+    }
+
+    _startClipboardWatcher() {
+        const wlPaste = GLib.find_program_in_path('wl-paste');
+        if (!wlPaste) {
+            log('niri-panel: wl-paste not found; clipboard sync disabled');
+            return;
+        }
+
+        const launcher = new Gio.SubprocessLauncher({
+            flags: Gio.SubprocessFlags.STDOUT_PIPE |
+                   Gio.SubprocessFlags.STDERR_SILENCE,
+        });
+        try {
+            this._clipboardWatcherProc = launcher.spawnv([
+                wlPaste, '--no-newline', '--type', 'text', '--watch',
+                'sh', '-c', 'base64 -w0; echo',
+            ]);
+        } catch (e) {
+            logError(e, 'niri-panel: failed to start clipboard watcher');
+            return;
+        }
+
+        this._clipboardWatcherCancellable = new Gio.Cancellable();
+        this._clipboardWatcherStdout = new Gio.DataInputStream({
+            base_stream: this._clipboardWatcherProc.get_stdout_pipe(),
+        });
+        this._readClipboardWatcher();
+    }
+
+    _readClipboardWatcher() {
+        if (!this._clipboardWatcherStdout ||
+            !this._clipboardWatcherCancellable)
+            return;
+
+        this._clipboardWatcherStdout.read_line_async(
+            GLib.PRIORITY_DEFAULT, this._clipboardWatcherCancellable,
+            (stream, res) => {
+                if (!this._clipboardWatcherStdout ||
+                    this._clipboardWatcherCancellable?.is_cancelled())
+                    return;
+
+                let line;
+                try {
+                    [line] = stream.read_line_finish_utf8(res);
+                } catch (e) {
+                    if (e.matches && e.matches(Gio.IOErrorEnum,
+                        Gio.IOErrorEnum.CANCELLED))
+                        return;
+                    logError(e, 'niri-panel: failed to read host clipboard');
+                    return;
+                }
+
+                if (line === null || line === undefined)
+                    return;
+                this._handleHostClipboardLine(line);
+                this._readClipboardWatcher();
+            });
+    }
+
+    _handleHostClipboardLine(line) {
+        const encoded = line.trim();
+        if (!encoded)
+            return;
+
+        let bytes;
+        try {
+            bytes = GLib.base64_decode(encoded);
+        } catch {
+            return;
+        }
+        if (!bytes || bytes.length === 0)
+            return;
+
+        this._applyHostClipboardText(new TextDecoder().decode(bytes));
+    }
+
+    _syncHostClipboard() {
+        if (this._clipboardSyncProc)
+            return;
+
+        const wlPaste = GLib.find_program_in_path('wl-paste');
+        if (!wlPaste)
+            return;
+
+        const launcher = new Gio.SubprocessLauncher({
+            flags: Gio.SubprocessFlags.STDOUT_PIPE |
+                   Gio.SubprocessFlags.STDERR_SILENCE,
+        });
+        let proc;
+        try {
+            proc = launcher.spawnv([
+                wlPaste, '--no-newline', '--type', 'text',
+            ]);
+        } catch {
+            return;
+        }
+
+        this._clipboardSyncProc = proc;
+        proc.communicate_utf8_async(null, null, (p, res) => {
+            if (this._clipboardSyncProc === p)
+                this._clipboardSyncProc = null;
+
+            let stdout;
+            try {
+                [, stdout] = p.communicate_utf8_finish(res);
+            } catch {
+                return;
+            }
+            if (typeof stdout === 'string' && stdout.length > 0)
+                this._applyHostClipboardText(stdout);
+        });
+    }
+
+    _applyHostClipboardText(text) {
+        if (text === this._clipboardText)
+            return;
+
+        this._clipboardText = text;
+        this._clipboardSyncingFromHost = true;
+        try {
+            St.Clipboard.get_default().set_text(
+                St.ClipboardType.CLIPBOARD, text);
+        } catch (e) {
+            logError(e, 'niri-panel: failed to set shell clipboard');
+        } finally {
+            this._clipboardSyncingFromHost = false;
+        }
+    }
+
+    _onShellClipboardChanged() {
+        if (this._clipboardSyncingFromHost)
+            return;
+
+        St.Clipboard.get_default().get_text(St.ClipboardType.CLIPBOARD,
+            (_clipboard, text) => {
+                if (typeof text !== 'string' || text.length === 0)
+                    return;
+                if (text === this._clipboardText)
+                    return;
+
+                this._clipboardText = text;
+                this._writeHostClipboard(text);
+            });
+    }
+
+    _writeHostClipboard(text) {
+        const wlCopy = GLib.find_program_in_path('wl-copy');
+        if (!wlCopy)
+            return;
+
+        const launcher = new Gio.SubprocessLauncher({
+            flags: Gio.SubprocessFlags.STDIN_PIPE |
+                   Gio.SubprocessFlags.STDOUT_SILENCE |
+                   Gio.SubprocessFlags.STDERR_SILENCE,
+        });
+        let proc;
+        try {
+            proc = launcher.spawnv([
+                wlCopy, '--type', 'text/plain;charset=utf-8',
+            ]);
+        } catch (e) {
+            logError(e, 'niri-panel: failed to run wl-copy');
+            return;
+        }
+
+        this._clipboardWriteProc = proc;
+        proc.communicate_utf8_async(text, null, (p, res) => {
+            if (this._clipboardWriteProc === p)
+                this._clipboardWriteProc = null;
+            try {
+                p.communicate_utf8_finish(res);
+            } catch {
+                // Ignore wl-copy failures.
+            }
+        });
+    }
+
+    _destroyClipboard() {
+        if (this._clipboardSelection && this._clipboardOwnerId) {
+            try {
+                this._clipboardSelection.disconnect(this._clipboardOwnerId);
+            } catch {
+                // Selection may already be gone.
+            }
+        }
+        this._clipboardSelection = null;
+        this._clipboardOwnerId = 0;
+
+        if (this._clipboardWatcherCancellable) {
+            this._clipboardWatcherCancellable.cancel();
+            this._clipboardWatcherCancellable = null;
+        }
+        if (this._clipboardWatcherStdout) {
+            try {
+                this._clipboardWatcherStdout.close(null);
+            } catch {
+                // Stream may already be closed.
+            }
+            this._clipboardWatcherStdout = null;
+        }
+        if (this._clipboardWatcherProc) {
+            try {
+                this._clipboardWatcherProc.force_exit();
+            } catch {
+                // Process may already have exited.
+            }
+            this._clipboardWatcherProc = null;
+        }
+        if (this._clipboardSyncProc) {
+            try {
+                this._clipboardSyncProc.force_exit();
+            } catch {
+                // Process may already have exited.
+            }
+            this._clipboardSyncProc = null;
+        }
+        if (this._clipboardWriteProc) {
+            try {
+                this._clipboardWriteProc.force_exit();
+            } catch {
+                // Process may already have exited.
+            }
+            this._clipboardWriteProc = null;
+        }
+        this._clipboardText = null;
+        this._clipboardSyncingFromHost = false;
+    }
+
+    _disableAppIconDrag(icon) {
+        if (!icon?._draggable)
+            return;
+        try {
+            icon.remove_action(icon._draggable.startGesture);
+        } catch {
+            // Draggable may already be gone.
+        }
+        icon._draggable = null;
+    }
+
+    _disableAppViewDrag(view) {
+        if (!view)
+            return;
+        if (!view._niriDragDisabled) {
+            view._niriDragDisabled = true;
+            view.connect('view-loaded',
+                () => this._disableAppViewDrag(view));
+        }
+        for (const item of view._items?.values?.() ?? [])
+            this._disableAppIconDrag(item);
+        for (const folder of view._folderIcons ?? []) {
+            if (folder.view)
+                this._disableAppViewDrag(folder.view);
+        }
     }
 
     _layoutSearch(monitor) {
@@ -830,6 +1113,7 @@ export default class NiriPanelExtension extends Extension {
         this._layoutSearch(this._dashMonitor());
         this._updateSearchKeyboardFocus();
         this._updateOverlayVisibility();
+        this._syncHostClipboard();
     }
 
     _hideSearch() {
@@ -1166,6 +1450,7 @@ export default class NiriPanelExtension extends Extension {
             return;
 
         icon._niriActivateHooked = true;
+        this._disableAppIconDrag(icon);
         const original = icon.activate.bind(icon);
         icon.activate = (...args) => {
             original(...args);
@@ -1962,6 +2247,7 @@ export default class NiriPanelExtension extends Extension {
         this._niriWorkspaces = [];
         this._niriFocusedId = null;
         this._clearNiriApps();
+        this._destroyClipboard();
 
         if (this._systemActions) {
             this._systemActions._updateLockScreen =

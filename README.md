@@ -49,6 +49,10 @@ Presents the original GNOME Shell top bar as a Wayland layer-shell surface on
   when a host search provider such as Nautilus is installed and enabled; typing
   starts a search immediately and focuses the entry on the first keystroke, and
   a translucent dark backdrop dims the Niri overview while results are shown;
+- bridges the text clipboard between the host Niri session and headless GNOME
+  Shell via `wl-paste`/`wl-copy`, so Ctrl+V works in the search entry, folder
+  rename, and other shell text fields, and copying from shell UI updates the
+  host clipboard;
 - when Niri's overview opens, the top bar fades to GNOME's transparent overview
   style and the Activities button becomes selected, matching GNOME Shell's
   overview appearance.
@@ -146,6 +150,8 @@ XDG_CURRENT_DESKTOP` from the Niri session (or use Niri's systemd integration).
 - Overview file search depends on a host search provider (for example GNOME
   Files/Nautilus) being installed and enabled in
   `org.gnome.desktop.search-providers`.
-- App grid drag-and-drop/folder editing may hit paths that assume GNOME's full
-  overview; basic launching, folders, pages, and keyboard navigation are
-  supported.
+- Clipboard sync is text-only and requires `wl-clipboard` (`wl-paste` and
+  `wl-copy`) on the host; rich content/images are not bridged.
+- Drag-and-drop reordering in the Dash and app grid is disabled (GNOME's DnD
+  paths assume the full overview); basic launching, folders, pages, and keyboard
+  navigation are supported.
