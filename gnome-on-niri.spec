@@ -1,6 +1,6 @@
 Name:           gnome-on-niri
 Version:        0.1.0
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Present the GNOME Shell top bar as a layer-shell surface on Niri
 License:        GPL-2.0-or-later
 URL:            https://github.com/ulysg/gnome-on-niri
@@ -85,5 +85,7 @@ bash -n bin/gnome-on-niri
 %{_libdir}/gnome-on-niri
 
 %changelog
+* Thu Dec 31 2026 ulysg <compte@ulys.ch> - 0.1.0-2
+- Rebuild with overview dash, Niri screenshot integration, and 60 Hz capture
 * Thu Dec 31 2026 ulysg <compte@ulys.ch> - 0.1.0-1
 - Initial package

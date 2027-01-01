@@ -43,6 +43,11 @@ Presents the original GNOME Shell top bar as a Wayland layer-shell surface on
   the overview, while right-clicking lists all of that app's Niri windows and
   stopped favorites launch normally (the Show Apps button is hidden since
   GNOME's app grid is not presented);
+- shows GNOME's search entry and results in the overview using its original
+  search UI: application search works out of the box, and file search works
+  when a host search provider such as Nautilus is installed and enabled; typing
+  starts a search immediately and focuses the entry on the first keystroke, and
+  a translucent dark backdrop dims the Niri overview while results are shown;
 - when Niri's overview opens, the top bar fades to GNOME's transparent overview
   style and the Activities button becomes selected, matching GNOME Shell's
   overview appearance.
@@ -137,3 +142,6 @@ XDG_CURRENT_DESKTOP` from the Niri session (or use Niri's systemd integration).
 - Exclusive-zone height is fixed to the initial panel height.
 - Workspace indicator requires the `niri` CLI in `PATH` and `NIRI_SOCKET` in the
   shell environment (`NIRI_PANEL_NIRI_BIN` can override the binary).
+- Overview file search depends on a host search provider (for example GNOME
+  Files/Nautilus) being installed and enabled in
+  `org.gnome.desktop.search-providers`.

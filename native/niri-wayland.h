@@ -60,8 +60,9 @@ gboolean niri_wayland_set_input_full (NiriWayland  *self,
                                       gboolean      full,
                                       GError      **error);
 
-void niri_wayland_set_keyboard_on_demand (NiriWayland *self,
-                                          gboolean     active);
+void niri_wayland_set_keyboard_interactivity (NiriWayland *self,
+                                              gboolean     on_demand,
+                                              gboolean     exclusive);
 
 void niri_wayland_set_input_rects (NiriWayland *self,
                                    const gint  *rects,

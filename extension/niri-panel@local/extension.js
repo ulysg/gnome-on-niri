@@ -9,6 +9,8 @@ import * as Dash from 'resource:///org/gnome/shell/ui/dash.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as Panel from 'resource:///org/gnome/shell/ui/panel.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import * as Search from 'resource:///org/gnome/shell/ui/search.js';
+import * as SearchController from 'resource:///org/gnome/shell/ui/searchController.js';
 import * as SystemActions from 'resource:///org/gnome/shell/misc/systemActions.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
@@ -190,6 +192,17 @@ export default class NiriPanelExtension extends Extension {
         this._dashVisible = false;
         this._dashAnimId = 0;
         this._dashSignalIds = [];
+        this._searchBackdrop = null;
+        this._searchMonitor = null;
+        this._searchBox = null;
+        this._searchEntry = null;
+        this._searchEntryBin = null;
+        this._searchController = null;
+        this._searchShowAppsButton = null;
+        this._searchVisible = false;
+        this._searchSignalIds = [];
+        this._searchKeyFocusId = 0;
+        this._searchKeyboardFocused = false;
         this._volumeOutput = null;
         this._volumeControl = null;
         this._volumeControlSignalIds = [];
@@ -204,6 +217,7 @@ export default class NiriPanelExtension extends Extension {
         this._brightnessTimerId = 0;
         this._overview = null;
         this._originalOverviewToggle = null;
+        this._originalOverviewHide = null;
         this._niriOverviewOpen = false;
         this._originalScreenshotOpen = null;
         this._originalUpdateHotCorners = null;
@@ -244,6 +258,7 @@ export default class NiriPanelExtension extends Extension {
         this._niriAppCache = new Map();
         this._unresolvedNiriAppIds = new Set();
         this._setupDash();
+        this._setupSearch();
 
         this._hideShellBackground();
         this._startNiriWorkspaceWatcher();
@@ -341,6 +356,14 @@ export default class NiriPanelExtension extends Extension {
         this._overview = Main.overview;
         this._originalOverviewToggle = Main.overview.toggle;
         Main.overview.toggle = () => {
+            const niriBin = GLib.getenv('NIRI_PANEL_NIRI_BIN') || 'niri';
+            Niri.clear_keyboard_focus();
+            spawnHostCommand([niriBin, 'msg', 'action', 'toggle-overview']);
+        };
+        this._originalOverviewHide = Main.overview.hide;
+        Main.overview.hide = () => {
+            if (!this._niriOverviewOpen)
+                return;
             const niriBin = GLib.getenv('NIRI_PANEL_NIRI_BIN') || 'niri';
             Niri.clear_keyboard_focus();
             spawnHostCommand([niriBin, 'msg', 'action', 'toggle-overview']);
@@ -581,6 +604,238 @@ export default class NiriPanelExtension extends Extension {
                 this._layoutDash(this._dashMonitor());
         });
         this._dashSignalIds.push([this._dash, iconSizeId]);
+    }
+
+    _setupSearch() {
+        const layoutManager = Main.layoutManager;
+
+        this._searchBackdrop = new St.Widget({
+            name: 'niri-search-backdrop',
+            reactive: true,
+            visible: false,
+            style: 'background-color: rgba(0, 0, 0, 0.72);',
+        });
+        this._searchBackdrop.connect('button-press-event', () => {
+            this._searchController?.reset();
+            return Clutter.EVENT_STOP;
+        });
+        layoutManager.addChrome(this._searchBackdrop, {
+            affectsStruts: false,
+            trackFullscreen: false,
+        });
+        if (layoutManager.uiGroup && layoutManager.panelBox) {
+            layoutManager.uiGroup.set_child_below_sibling(
+                this._searchBackdrop, layoutManager.panelBox);
+        }
+
+        this._searchBox = new St.BoxLayout({
+            name: 'niri-search-overlay',
+            orientation: Clutter.Orientation.VERTICAL,
+            reactive: false,
+            visible: false,
+        });
+        layoutManager.addChrome(this._searchBox, {
+            affectsStruts: false,
+            trackFullscreen: false,
+        });
+
+        this._searchEntry = new Search.SearchEntry({
+            style_class: 'search-entry',
+            hint_text: _('Type to search'),
+            track_hover: true,
+            can_focus: true,
+        });
+        this._searchEntry.set_offscreen_redirect(
+            Clutter.OffscreenRedirect.ALWAYS);
+        this._searchEntryBin = new St.Bin({
+            child: this._searchEntry,
+            x_expand: true,
+            x_align: Clutter.ActorAlign.CENTER,
+        });
+        this._searchBox.add_child(this._searchEntryBin);
+        this._searchEntry.connect('notify::mapped', () => {
+            if (!this._searchVisible ||
+                global.stage.get_key_focus() !== this._searchEntry)
+                this._searchEntry.clutter_text.set_cursor_visible(false);
+        });
+
+        this._searchShowAppsButton = new St.Button({
+            visible: false,
+            can_focus: false,
+        });
+        this._searchController = new SearchController.SearchController(
+            this._searchEntry, this._searchShowAppsButton);
+        this._searchController.visible = false;
+        this._searchBox.add_child(this._searchController);
+        this._searchController.connect('notify::search-active', () => {
+            const active = this._searchController.searchActive;
+            this._searchController.visible = active;
+            if (this._searchBackdrop)
+                this._searchBackdrop.visible = active;
+            this._updateInputRects();
+        });
+
+        const update = () => this._updateInputRects();
+        const actors = [
+            this._searchBox,
+            this._searchEntry,
+            this._searchController,
+        ];
+        for (const actor of actors) {
+            for (const signal of [
+                'notify::allocation',
+                'notify::position',
+                'notify::size',
+                'notify::mapped',
+                'notify::visible',
+            ]) {
+                this._searchSignalIds.push(
+                    [actor, actor.connect(signal, update)]);
+            }
+        }
+
+        this._searchKeyFocusId = global.stage.connect(
+            'notify::key-focus', () => this._updateSearchKeyboardFocus());
+    }
+
+    _layoutSearch(monitor) {
+        if (!this._searchBox || !monitor)
+            return;
+
+        this._searchMonitor = monitor;
+        const width = Math.max(1, Math.min(1044, monitor.width - 48));
+        const panelHeight = Main.panel?.height ?? 32;
+        const top = monitor.y + Math.max(panelHeight + 24,
+            Math.round(monitor.height * 0.06));
+        const bottomReserve = Math.max(120,
+            Math.round(monitor.height * 0.18));
+        const height = Math.max(1,
+            monitor.height - (top - monitor.y) - bottomReserve);
+        this._searchBox.set_position(
+            monitor.x + Math.round((monitor.width - width) / 2), top);
+        this._searchBox.set_size(width, height);
+
+        if (this._searchBackdrop) {
+            this._searchBackdrop.set_position(monitor.x, monitor.y);
+            this._searchBackdrop.set_size(monitor.width, monitor.height);
+        }
+    }
+
+    _showSearch() {
+        if (!this._searchBox || this._searchVisible)
+            return;
+
+        this._searchVisible = true;
+        this._searchController?.prepareToEnterOverview();
+        this._searchBox.show();
+        this._layoutSearch(this._dashMonitor());
+        this._updateSearchKeyboardFocus();
+        this._updateInputRects();
+    }
+
+    _hideSearch() {
+        if (!this._searchBox || !this._searchVisible)
+            return;
+
+        this._searchVisible = false;
+        this._setSearchKeyboardFocus(false);
+        this._searchController?.prepareToLeaveOverview();
+        this._searchController?.reset();
+        this._searchBox.hide();
+        if (this._searchBackdrop)
+            this._searchBackdrop.hide();
+        this._updateInputRects();
+    }
+
+    _updateSearchKeyboardFocus() {
+        this._setSearchKeyboardFocus(this._searchVisible);
+    }
+
+    _setSearchKeyboardFocus(focused) {
+        if (this._searchKeyboardFocused === focused)
+            return;
+
+        this._searchKeyboardFocused = focused;
+        Niri.set_keyboard_focus(focused);
+    }
+
+    _actorInputRect(actor) {
+        if (!actor || !actor.visible || actor.opacity <= 0)
+            return null;
+
+        const [x, y] = actor.get_transformed_position();
+        const [width, height] = actor.get_transformed_size();
+        if (!Number.isFinite(x) || !Number.isFinite(y) ||
+            !Number.isFinite(width) || !Number.isFinite(height) ||
+            width <= 0 || height <= 0)
+            return null;
+
+        return [
+            Math.round(x), Math.round(y),
+            Math.ceil(width), Math.ceil(height),
+        ];
+    }
+
+    _searchInputRects() {
+        if (!this._searchVisible || !this._searchBox)
+            return [];
+
+        if (this._searchController?.searchActive) {
+            const monitor = this._searchMonitor ?? this._dashMonitor();
+            if (monitor) {
+                return [[
+                    monitor.x, monitor.y,
+                    monitor.width, monitor.height,
+                ]];
+            }
+        }
+
+        const rects = [];
+        const entryRect = this._actorInputRect(this._searchEntry);
+        if (entryRect)
+            rects.push(entryRect);
+        return rects;
+    }
+
+    _destroySearch() {
+        if (this._searchKeyFocusId) {
+            global.stage.disconnect(this._searchKeyFocusId);
+            this._searchKeyFocusId = 0;
+        }
+        for (const [obj, id] of this._searchSignalIds) {
+            try {
+                obj.disconnect(id);
+            } catch {
+                // Actor may already be destroyed.
+            }
+        }
+        this._searchSignalIds = [];
+
+        if (this._searchBox) {
+            try {
+                Main.layoutManager.removeChrome(this._searchBox);
+                this._searchBox.destroy();
+            } catch {
+                // Actor may already be destroyed.
+            }
+            this._searchBox = null;
+        }
+        if (this._searchBackdrop) {
+            try {
+                Main.layoutManager.removeChrome(this._searchBackdrop);
+                this._searchBackdrop.destroy();
+            } catch {
+                // Actor may already be destroyed.
+            }
+            this._searchBackdrop = null;
+        }
+        this._searchMonitor = null;
+        this._searchEntry = null;
+        this._searchEntryBin = null;
+        this._searchController = null;
+        this._searchShowAppsButton = null;
+        this._searchVisible = false;
+        this._searchKeyboardFocused = false;
     }
 
     _lookupNiriApp(appId, pid = 0) {
@@ -963,6 +1218,9 @@ export default class NiriPanelExtension extends Extension {
             if (dashRect)
                 rects.push(dashRect);
         }
+
+        for (const rect of this._searchInputRects())
+            rects.push(rect);
 
         const key = rects.map(r => r.join(',')).join(';');
         if (key === this._inputRectsKey)
@@ -1398,8 +1656,10 @@ export default class NiriPanelExtension extends Extension {
                 this._closeActiveMenus();
                 Niri.clear_keyboard_focus();
                 this._showDash();
+                this._showSearch();
             } else {
                 this._hideDash();
+                this._hideSearch();
             }
         }
     }
@@ -1615,6 +1875,7 @@ export default class NiriPanelExtension extends Extension {
         this._bannerBin = null;
         this._setNotificationInputRect(null);
         this._hideDash(false);
+        this._hideSearch();
 
         if (this._volumeRetryId) {
             GLib.source_remove(this._volumeRetryId);
@@ -1648,9 +1909,13 @@ export default class NiriPanelExtension extends Extension {
         }
         if (this._overview && this._originalOverviewToggle) {
             this._overview.toggle = this._originalOverviewToggle;
-            this._overview = null;
             this._originalOverviewToggle = null;
         }
+        if (this._overview && this._originalOverviewHide) {
+            this._overview.hide = this._originalOverviewHide;
+            this._originalOverviewHide = null;
+        }
+        this._overview = null;
         if (this._originalUpdateHotCorners) {
             Main.layoutManager._updateHotCorners =
                 this._originalUpdateHotCorners;
@@ -1710,6 +1975,7 @@ export default class NiriPanelExtension extends Extension {
         this._extraPanels = [];
         this._panels = [];
         this._destroyDash();
+        this._destroySearch();
         this._inputRectsKey = null;
 
         for (const actor of this._hidden) {

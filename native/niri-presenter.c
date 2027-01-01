@@ -29,6 +29,7 @@ typedef struct
   gboolean dirty;
   gboolean pointer_inside;
   gboolean keyboard_on_demand;
+  gboolean keyboard_exclusive;
   gboolean logged_update;
   guint tick_count;
 } PresenterOutput;
@@ -56,6 +57,7 @@ struct _Presenter
 
   gboolean input_full;
   gboolean keyboard_clearing;
+  gboolean keyboard_focus;
   guint keyboard_reenable_id;
 
   GArray *input_rects;
@@ -101,14 +103,20 @@ update_keyboard_interactivity (Presenter *p)
 
   for (i = 0; i < p->outputs->len; i++) {
     PresenterOutput *o = g_ptr_array_index (p->outputs, i);
-    gboolean want;
+    gboolean on_demand;
+    gboolean exclusive;
 
-    want = !p->keyboard_clearing && (p->input_full || o->pointer_inside);
-    if (want == o->keyboard_on_demand)
+    exclusive = !p->keyboard_clearing && p->keyboard_focus;
+    on_demand = !p->keyboard_clearing && !exclusive &&
+                (p->input_full || o->pointer_inside);
+    if (on_demand == o->keyboard_on_demand &&
+        exclusive == o->keyboard_exclusive)
       continue;
 
-    o->keyboard_on_demand = want;
-    niri_wayland_set_keyboard_on_demand (o->wayland, want);
+    o->keyboard_on_demand = on_demand;
+    o->keyboard_exclusive = exclusive;
+    niri_wayland_set_keyboard_interactivity (o->wayland,
+                                             on_demand, exclusive);
   }
 }
 
@@ -1077,4 +1085,21 @@ niri_clear_keyboard_focus (void)
     return;
 
   clear_keyboard_focus (presenter);
+}
+
+void
+niri_set_keyboard_focus (gboolean focused)
+{
+  if (!presenter || presenter->keyboard_focus == focused)
+    return;
+
+  presenter->keyboard_focus = focused;
+  if (focused) {
+    if (presenter->keyboard_reenable_id) {
+      g_source_remove (presenter->keyboard_reenable_id);
+      presenter->keyboard_reenable_id = 0;
+    }
+    presenter->keyboard_clearing = FALSE;
+  }
+  update_keyboard_interactivity (presenter);
 }

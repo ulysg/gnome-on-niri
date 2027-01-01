@@ -1338,16 +1338,24 @@ niri_wayland_set_input_full (NiriWayland  *self,
 }
 
 void
-niri_wayland_set_keyboard_on_demand (NiriWayland *self,
-                                     gboolean     active)
+niri_wayland_set_keyboard_interactivity (NiriWayland *self,
+                                         gboolean     on_demand,
+                                         gboolean     exclusive)
 {
+  guint32 interactivity;
+
   if (!self || !self->surface || !self->layer_surface)
     return;
 
-  zwlr_layer_surface_v1_set_keyboard_interactivity (
-    self->layer_surface,
-    active ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND
-           : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+  if (exclusive)
+    interactivity = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE;
+  else if (on_demand)
+    interactivity = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND;
+  else
+    interactivity = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
+
+  zwlr_layer_surface_v1_set_keyboard_interactivity (self->layer_surface,
+                                                    interactivity);
   wl_surface_commit (self->surface);
 
   if (wl_display_flush (self->display) < 0 && errno != EAGAIN)
