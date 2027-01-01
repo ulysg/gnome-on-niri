@@ -13,10 +13,10 @@ with clickable banner input regions; multi-output panels presented on all detect
 Niri outputs; output hotplug/resolution/scale changes automatically restart the headless
 shell; GNOME's overview Dash is shown at the bottom while Niri's overview is open,
 including running apps tracked from Niri's window list, the overview also shows GNOME's
-search entry/results (apps plus host remote providers such as Nautilus for files) with
-type-to-search focusing the entry on first input and a dim backdrop over the Niri
-overview, and the panel uses GNOME's transparent overview style with the Activities
-button selected).
+search entry/results (apps plus host remote providers such as Nautilus for files) and
+the app grid on the same dim backdrop, with type-to-search focusing the entry on first
+input, and the panel uses GNOME's transparent overview style with the Activities button
+selected).
 
 Target: GNOME Shell **51.2**, used as a git submodule and kept **unmodified**, with our code
 outside it wherever possible. First deliverable is intentionally very small: show the panel

@@ -5,6 +5,7 @@ import Shell from 'gi://Shell';
 import St from 'gi://St';
 import Niri from 'gi://Niri';
 
+import * as AppDisplay from 'resource:///org/gnome/shell/ui/appDisplay.js';
 import * as Dash from 'resource:///org/gnome/shell/ui/dash.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as Panel from 'resource:///org/gnome/shell/ui/panel.js';
@@ -198,11 +199,14 @@ export default class NiriPanelExtension extends Extension {
         this._searchEntry = null;
         this._searchEntryBin = null;
         this._searchController = null;
-        this._searchShowAppsButton = null;
         this._searchVisible = false;
         this._searchSignalIds = [];
         this._searchKeyFocusId = 0;
         this._searchKeyboardFocused = false;
+        this._appGridBox = null;
+        this._appDisplay = null;
+        this._appGridVisible = false;
+        this._appGridSignalIds = [];
         this._volumeOutput = null;
         this._volumeControl = null;
         this._volumeControlSignalIds = [];
@@ -259,6 +263,7 @@ export default class NiriPanelExtension extends Extension {
         this._unresolvedNiriAppIds = new Set();
         this._setupDash();
         this._setupSearch();
+        this._setupAppGrid();
 
         this._hideShellBackground();
         this._startNiriWorkspaceWatcher();
@@ -542,12 +547,6 @@ export default class NiriPanelExtension extends Extension {
         this._dash.y_expand = true;
         this._dashBox.add_child(this._dash);
 
-        const showApps = this._dash._showAppsIcon;
-        if (showApps)
-            showApps.hide();
-        this._dash.showAppsButton.reactive = false;
-        this._dash.showAppsButton.can_focus = false;
-
         const appSystem = Shell.AppSystem.get_default();
         const getRunning = appSystem.get_running.bind(appSystem);
         this._dash._appSystem = {
@@ -613,10 +612,13 @@ export default class NiriPanelExtension extends Extension {
             name: 'niri-search-backdrop',
             reactive: true,
             visible: false,
-            style: 'background-color: rgba(0, 0, 0, 0.72);',
+            style: 'background-color: rgba(0, 0, 0, 0.75);',
         });
         this._searchBackdrop.connect('button-press-event', () => {
-            this._searchController?.reset();
+            if (this._searchController?.searchActive)
+                this._searchController.reset();
+            else if (this._dash?.showAppsButton.checked)
+                this._dash.showAppsButton.checked = false;
             return Clutter.EVENT_STOP;
         });
         layoutManager.addChrome(this._searchBackdrop, {
@@ -659,20 +661,14 @@ export default class NiriPanelExtension extends Extension {
                 this._searchEntry.clutter_text.set_cursor_visible(false);
         });
 
-        this._searchShowAppsButton = new St.Button({
-            visible: false,
-            can_focus: false,
-        });
         this._searchController = new SearchController.SearchController(
-            this._searchEntry, this._searchShowAppsButton);
+            this._searchEntry, this._dash.showAppsButton);
         this._searchController.visible = false;
         this._searchBox.add_child(this._searchController);
         this._searchController.connect('notify::search-active', () => {
-            const active = this._searchController.searchActive;
-            this._searchController.visible = active;
-            if (this._searchBackdrop)
-                this._searchBackdrop.visible = active;
-            this._updateInputRects();
+            this._searchController.visible =
+                this._searchController.searchActive;
+            this._updateOverlayVisibility();
         });
 
         const update = () => this._updateInputRects();
@@ -698,6 +694,76 @@ export default class NiriPanelExtension extends Extension {
             'notify::key-focus', () => this._updateSearchKeyboardFocus());
     }
 
+    _setupAppGrid() {
+        const layoutManager = Main.layoutManager;
+
+        this._appGridBox = new St.Widget({
+            name: 'niri-app-grid-overlay',
+            reactive: true,
+            visible: false,
+            layout_manager: new Clutter.BinLayout(),
+        });
+        layoutManager.addChrome(this._appGridBox, {
+            affectsStruts: false,
+            trackFullscreen: false,
+        });
+        if (this._searchBox && layoutManager.uiGroup) {
+            layoutManager.uiGroup.set_child_below_sibling(
+                this._appGridBox, this._searchBox);
+        }
+
+        this._appDisplay = new AppDisplay.AppDisplay();
+        this._appDisplay.addFolderDialog = dialog => {
+            layoutManager.uiGroup.add_child(dialog);
+            dialog.connect('open-state-changed', (o, isOpen) => {
+                this._appDisplay._currentDialog?.disconnectObject(
+                    this._appDisplay);
+                this._appDisplay._currentDialog = null;
+                if (isOpen) {
+                    this._appDisplay._currentDialog = dialog;
+                    this._appDisplay._currentDialog.connectObject('destroy',
+                        () => (this._appDisplay._currentDialog = null),
+                        this._appDisplay);
+                }
+                this._appDisplay._displayingDialog = isOpen;
+            });
+        };
+        this._appGridBox.add_child(this._appDisplay);
+
+        this._appGridBox.connect('captured-event', (_actor, event) => {
+            if (event.type() !== Clutter.EventType.BUTTON_PRESS)
+                return Clutter.EVENT_PROPAGATE;
+
+            const source = global.stage.get_event_actor(event);
+            if (!this._isAppGridBackground(source))
+                return Clutter.EVENT_PROPAGATE;
+
+            if (this._dash?.showAppsButton.checked)
+                this._dash.showAppsButton.checked = false;
+            return Clutter.EVENT_STOP;
+        });
+
+        const checkedId = this._dash.showAppsButton.connect(
+            'notify::checked', () => {
+                if (this._dash.showAppsButton.checked &&
+                    this._searchEntry?.text)
+                    this._searchController?.reset();
+                this._updateOverlayVisibility();
+            });
+        this._appGridSignalIds.push(
+            [this._dash.showAppsButton, checkedId]);
+    }
+
+    _isAppGridBackground(source) {
+        let actor = source;
+        while (actor && actor !== this._appGridBox) {
+            if (actor instanceof St.Button)
+                return false;
+            actor = actor.get_parent();
+        }
+        return true;
+    }
+
     _layoutSearch(monitor) {
         if (!this._searchBox || !monitor)
             return;
@@ -719,6 +785,39 @@ export default class NiriPanelExtension extends Extension {
             this._searchBackdrop.set_position(monitor.x, monitor.y);
             this._searchBackdrop.set_size(monitor.width, monitor.height);
         }
+
+        if (this._appGridBox) {
+            const [, entryHeight] =
+                this._searchEntry.get_preferred_height(width);
+            const gridTop = top + Math.max(48, Math.round(entryHeight)) + 12;
+            const gridWidth = Math.max(1, monitor.width - 48);
+            const gridHeight = Math.max(1,
+                monitor.height - (gridTop - monitor.y) - bottomReserve);
+            this._appGridBox.set_position(monitor.x + 24, gridTop);
+            this._appGridBox.set_size(gridWidth, gridHeight);
+        }
+    }
+
+    _updateOverlayVisibility() {
+        const searchActive = !!this._searchController?.searchActive;
+        const gridChecked = !!this._dash?.showAppsButton.checked;
+        const showGrid = this._searchVisible && gridChecked && !searchActive;
+
+        if (this._appGridBox) {
+            if (showGrid) {
+                this._appGridBox.show();
+                this._layoutSearch(this._dashMonitor());
+            } else {
+                this._appGridBox.hide();
+            }
+        }
+        this._appGridVisible = showGrid;
+
+        if (this._searchBackdrop) {
+            this._searchBackdrop.visible =
+                this._searchVisible && (searchActive || showGrid);
+        }
+        this._updateInputRects();
     }
 
     _showSearch() {
@@ -730,7 +829,7 @@ export default class NiriPanelExtension extends Extension {
         this._searchBox.show();
         this._layoutSearch(this._dashMonitor());
         this._updateSearchKeyboardFocus();
-        this._updateInputRects();
+        this._updateOverlayVisibility();
     }
 
     _hideSearch() {
@@ -739,12 +838,13 @@ export default class NiriPanelExtension extends Extension {
 
         this._searchVisible = false;
         this._setSearchKeyboardFocus(false);
+        if (this._dash?.showAppsButton.checked)
+            this._dash.showAppsButton.checked = false;
         this._searchController?.prepareToLeaveOverview();
         this._searchController?.reset();
         this._searchBox.hide();
-        if (this._searchBackdrop)
-            this._searchBackdrop.hide();
-        this._updateInputRects();
+        this._appDisplay?.goToPage(0, false);
+        this._updateOverlayVisibility();
     }
 
     _updateSearchKeyboardFocus() {
@@ -780,7 +880,7 @@ export default class NiriPanelExtension extends Extension {
         if (!this._searchVisible || !this._searchBox)
             return [];
 
-        if (this._searchController?.searchActive) {
+        if (this._searchController?.searchActive || this._appGridVisible) {
             const monitor = this._searchMonitor ?? this._dashMonitor();
             if (monitor) {
                 return [[
@@ -795,6 +895,29 @@ export default class NiriPanelExtension extends Extension {
         if (entryRect)
             rects.push(entryRect);
         return rects;
+    }
+
+    _destroyAppGrid() {
+        for (const [obj, id] of this._appGridSignalIds) {
+            try {
+                obj.disconnect(id);
+            } catch {
+                // Actor may already be destroyed.
+            }
+        }
+        this._appGridSignalIds = [];
+
+        if (this._appGridBox) {
+            try {
+                Main.layoutManager.removeChrome(this._appGridBox);
+                this._appGridBox.destroy();
+            } catch {
+                // Actor may already be destroyed.
+            }
+            this._appGridBox = null;
+        }
+        this._appDisplay = null;
+        this._appGridVisible = false;
     }
 
     _destroySearch() {
@@ -833,7 +956,6 @@ export default class NiriPanelExtension extends Extension {
         this._searchEntry = null;
         this._searchEntryBin = null;
         this._searchController = null;
-        this._searchShowAppsButton = null;
         this._searchVisible = false;
         this._searchKeyboardFocused = false;
     }
@@ -1974,6 +2096,7 @@ export default class NiriPanelExtension extends Extension {
         }
         this._extraPanels = [];
         this._panels = [];
+        this._destroyAppGrid();
         this._destroyDash();
         this._destroySearch();
         this._inputRectsKey = null;

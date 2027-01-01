@@ -41,8 +41,9 @@ Presents the original GNOME Shell top bar as a Wayland layer-shell surface on
   running apps tracked from
   Niri's window list; clicking a running app focuses its Niri window and closes
   the overview, while right-clicking lists all of that app's Niri windows and
-  stopped favorites launch normally (the Show Apps button is hidden since
-  GNOME's app grid is not presented);
+  stopped favorites launch normally; the Show Apps button shows GNOME's
+  original app grid over the same dark backdrop (with folders, pages, and
+  keyboard navigation);
 - shows GNOME's search entry and results in the overview using its original
   search UI: application search works out of the box, and file search works
   when a host search provider such as Nautilus is installed and enabled; typing
@@ -145,3 +146,6 @@ XDG_CURRENT_DESKTOP` from the Niri session (or use Niri's systemd integration).
 - Overview file search depends on a host search provider (for example GNOME
   Files/Nautilus) being installed and enabled in
   `org.gnome.desktop.search-providers`.
+- App grid drag-and-drop/folder editing may hit paths that assume GNOME's full
+  overview; basic launching, folders, pages, and keyboard navigation are
+  supported.
